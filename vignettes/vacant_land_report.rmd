@@ -1,0 +1,583 @@
+---
+title: "What if vacant land in Cook County were assessed at 25%? A PTAXSIM counterfactual"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+```
+
+## Background
+
+In most of Illinois, vacant land and commercial property are assessed at the same level of
+assessment (LOA): 33⅓% of market value. Cook County assesses them differently. By ordinance,
+residential property and vacant land are assessed at **10%** of market value, while commercial
+property is assessed at **25%**. Because tax rates are set to raise a fixed levy from the
+taxable base, a lower LOA means vacant land carries less of the tax burden than it would at a
+higher LOA, and its effective tax rate is less than half that of commercial property.
+
+This vignette uses PTAXSIM to ask a counterfactual question:
+
+> **If vacant land were assessed at 25% instead of 10% in tax year 2025, how would property
+> tax bills and tax rates change?**
+
+We look at how assessed values (AVs) change for vacant land, how median bills change for
+vacant, residential, apartment, and commercial/industrial properties in each municipality, and
+how tax rates change across tax codes. Because a tax code's rate is shared by every property in
+it, the percent change in a tax code's rate is also the percent change in the bill of any
+non-vacant property in that tax code.
+
+## Setup and parameters
+
+Three variables control the whole analysis, so it can be adapted to other classes, years, or LOAs.
+The code below uses the tidyverse for data wrangling. PTAXSIM's functions work with `data.table`
+objects, so the code converts to `data.table` only where it passes data into `tax_bill()`.
+
+```{r params, eval=FALSE}
+library(ptaxsim)
+library(DBI)
+library(tidyverse)
+library(bit64)
+
+# Tax year of interest
+tax_year <- 2025
+
+# 3-digit class codes whose AVs will be modified (class 1: vacant land)
+counterfactual_class_list <- c("100", "190")
+
+# Multiplier converting the current 10% LOA to a 25% LOA
+counterfactual_LOA_change <- 0.25 / 0.10   # 2.5
+
+ptaxsim_db_conn <- DBI::dbConnect(RSQLite::SQLite(), "./ptaxsim-2025.0.0.db")
+```
+
+Class 100 is classified as "Vacant Land" and class 190 is classified as "Minor Improvement
+on Vacant Land" ([source](https://prodassets.cookcountyassessoril.gov/s3fs-public/form_documents/Class_codes_definitions_12.16.24_0.pdf?VersionId=O6TFbl9Nop_06LDdiBKus1AXNVzeiRoa)).
+
+## Method
+
+PTAXSIM recalculates a tax bill from three inputs: each PIN's Equalized Assessed Value (EAV)
+and exemptions, each taxing agency's levy and total EAV, and TIF information. The
+counterfactual changes only the vacant land assessments. Everything else stays as it was in 2025.
+
+A note on EAV: a property's Assessed Value (AV) is a percentage of its fair market value
+(the level of assessment). Its Equalized Assessed Value (EAV) is the AV multiplied by the
+State Equalization Factor. Taxes are calculated on EAV.
+
+1. **Raise vacant land AV and EAV** by `counterfactual_LOA_change`.
+2. **Split the gained EAV between the tax base and the TIF increment.** In a TIF district,
+   agencies collect only on each parcel's frozen EAV; everything above it (the increment)
+   goes to the TIF. A reassessed vacant parcel inside a TIF therefore adds only the part of its
+   gain that stays below its frozen EAV to the agency tax base, and the rest goes to the TIF.
+   Outside TIFs, the full gain enters the base.
+3. **Grow each agency's total EAV** by the gained base EAV, holding the levy fixed. Rates fall
+   because the same levy is spread over a larger base.
+4. **Recalculate bills** for every PIN with `tax_bill()`, using the counterfactual PIN, agency,
+   and TIF inputs, and compare to the actual 2025 bills.
+
+### Where vacant land is concentrated
+
+```{r map-vacant, eval=file.exists("map_vacant_parcels_polygons_tif.png"), out.width="100%"}
+knitr::include_graphics("map_vacant_parcels_polygons_tif.png")
+```
+
+The Northwest and Southern regions of Cook County contain the largest share of vacant land. This
+vacant land is largely concentrated in industrial regions along the O'Hare corridor in Elk Grove
+Village and in the industrial region of the South Side centered around Chicago Heights.
+
+```{r vacant-area-txt, include=FALSE}
+library(tidyverse)
+f_muni <- "summary_tables/vacant_share_by_municipality.csv"
+vac_area_txt <- "[TODO: run counterfactual-vacant-share-muni-map.R to add the share of parcel area that is vacant.]"
+if (file.exists(f_muni)) {
+  ms <- read_csv(f_muni, show_col_types = FALSE)
+  vac_area_txt <- sprintf(
+    "Across Cook County, vacant parcels make up about %.1f%% of parcel area (%.1f of %.0f square miles of parcels).",
+    100 * sum(ms$vacant_sqmi) / sum(ms$parcel_sqmi), sum(ms$vacant_sqmi), sum(ms$parcel_sqmi))
+}
+```
+
+`r vac_area_txt`
+
+```{r map-vacant-share, eval=file.exists("map_vacant_share_by_municipality.png"), out.width="100%"}
+knitr::include_graphics("map_vacant_share_by_municipality.png")
+```
+
+### Vacant PINs and the TIF split
+
+```{r vacant, eval=FALSE}
+pins_all <- DBI::dbGetQuery(
+  ptaxsim_db_conn,
+  paste0("SELECT pin, class, tax_code_num, tax_bill_total FROM pin WHERE year = ", tax_year)
+) |>
+  as_tibble() |>
+  mutate(tax_code = as.character(tax_code_num))
+
+vac <- pins_all |>
+  filter(class %in% counterfactual_class_list) |>
+  select(pin, class, tax_code) |>
+  inner_join(
+    lookup_pin(tax_year, pull(filter(pins_all, class %in% counterfactual_class_list), pin)) |>
+      as_tibble() |>
+      select(pin, av, eav),
+    by = "pin"
+  )
+
+# Frozen (base) EAV for PINs inside a TIF
+tif_pin <- DBI::dbGetQuery(
+  ptaxsim_db_conn,
+  paste0("SELECT pin, pin_frozen_eav FROM pin_tif_distribution WHERE year = ", tax_year)
+) |>
+  as_tibble() |>
+  filter(pin %in% vac$pin)
+
+vac <- vac |>
+  left_join(tif_pin, by = "pin") |>
+  mutate(in_tif = !is.na(pin_frozen_eav))
+
+# Reconcile with PTAXSIM's own TIF share: if the share implied by the frozen EAV disagrees
+# with the share PTAXSIM uses, treat the PIN as outside a TIF so the counterfactual stays
+# consistent with the actual bills.
+ptax_share <- lookup_pin_tif(tax_year, vac$pin[vac$in_tif]) |>
+  as_tibble() |>
+  group_by(pin) |>
+  summarise(tif_share_ptax = sum(tif_share), .groups = "drop")
+
+vac <- vac |>
+  left_join(ptax_share, by = "pin") |>
+  mutate(
+    share_check    = (eav - pmin(eav, pin_frozen_eav)) / eav,
+    reconcile      = coalesce(in_tif & abs(share_check - tif_share_ptax) > 0.001, FALSE),
+    pin_frozen_eav = if_else(reconcile, NA_real_, as.numeric(pin_frozen_eav)),
+    in_tif         = in_tif & !reconcile
+  ) |>
+  select(-share_check, -reconcile, -tif_share_ptax)
+
+# Counterfactual AV and EAV
+k <- counterfactual_LOA_change
+
+vac <- vac |>
+  mutate(
+    av_cf  = as.integer(round(av  * k)),
+    eav_cf = as.integer(round(eav * k)),
+    # Gain that enters the agency base: all of it outside TIFs; only the part below the
+    # frozen EAV inside TIFs
+    base_old  = if_else(in_tif, pmin(as.numeric(eav),    pin_frozen_eav), as.numeric(eav)),
+    base_new  = if_else(in_tif, pmin(as.numeric(eav_cf), pin_frozen_eav), as.numeric(eav_cf)),
+    base_gain = base_new - base_old,
+    # Share of each PIN's counterfactual EAV that goes to the TIF
+    tif_share_cf = if_else(in_tif & eav_cf > 0, (eav_cf - base_new) / eav_cf, 0)
+  )
+```
+
+A small number of PINs appear in PTAXSIM's PIN-level TIF table with a frozen EAV of 0 and an
+EAV of only a few dollars. PTAXSIM's own bill calculation gives these PINs a TIF share of 0, so
+the reconciliation step above treats them as outside a TIF. This keeps the counterfactual
+consistent with the actual bills, and the effect on the results is negligible.
+
+### Counterfactual agency data
+
+```{r agency, eval=FALSE}
+all_tc <- DBI::dbGetQuery(
+  ptaxsim_db_conn,
+  paste0("SELECT DISTINCT tax_code_num FROM pin WHERE year = ", tax_year)
+)$tax_code_num |>
+  as.character()
+
+agency_actual <- lookup_agency(tax_year, all_tc) |> as_tibble()
+
+# EAV gained by each tax code's agency base, then summed up to each agency
+gain_tc <- vac |>
+  group_by(tax_code) |>
+  summarise(tc_gain = sum(base_gain), .groups = "drop")
+
+agency_cf <- agency_actual |>
+  left_join(gain_tc, by = "tax_code") |>
+  mutate(tc_gain = coalesce(tc_gain, 0)) |>
+  group_by(agency_num) |>
+  mutate(agency_gain = sum(tc_gain)) |>
+  ungroup() |>
+  mutate(agency_total_eav = bit64::as.integer64(
+    round(bit64::as.double.integer64(agency_total_eav) + agency_gain))) |>
+  select(-tc_gain, -agency_gain)
+```
+
+### Recalculating bills
+
+PTAXSIM's `tax_bill()` expects `data.table` inputs with their keys, so the tidyverse tables are
+converted back at this step. The bills are calculated in chunks of PINs and collapsed to one
+row per PIN.
+
+```{r bills, eval=FALSE}
+agency_actual_dt <- data.table::as.data.table(agency_actual)
+agency_cf_dt     <- data.table::as.data.table(agency_cf)
+data.table::setkey(agency_actual_dt, year, tax_code, agency_num)
+data.table::setkey(agency_cf_dt,     year, tax_code, agency_num)
+
+run_bills <- function(pins) {
+  pin_a     <- lookup_pin(tax_year, pins)
+  pin_tif_a <- lookup_pin_tif(tax_year, pins)
+
+  # Counterfactual inputs: only vacant PINs change
+  pin_c <- pin_a |>
+    as_tibble() |>
+    left_join(select(vac, pin, av_cf, eav_cf), by = "pin") |>
+    mutate(av = coalesce(av_cf, av), eav = coalesce(eav_cf, eav)) |>
+    select(-av_cf, -eav_cf) |>
+    data.table::as.data.table()
+  data.table::setkey(pin_c, year, pin)
+
+  pin_tif_c <- pin_tif_a |>
+    as_tibble() |>
+    left_join(select(vac, pin, tif_share_cf), by = "pin") |>
+    mutate(tif_share = coalesce(tif_share_cf, tif_share)) |>
+    select(-tif_share_cf) |>
+    data.table::as.data.table()
+  data.table::setkey(pin_tif_c, year, pin, agency_num)
+
+  bill_a <- tax_bill(tax_year, pins, agency_dt = agency_actual_dt, pin_dt = pin_a, pin_tif_dt = pin_tif_a)
+  bill_c <- tax_bill(tax_year, pins, agency_dt = agency_cf_dt,     pin_dt = pin_c, pin_tif_dt = pin_tif_c)
+
+  one_row <- function(b) {
+    b |>
+      as_tibble() |>
+      group_by(pin, class, tax_code) |>
+      summarise(bill = sum(final_tax), eav = max(eav), .groups = "drop")
+  }
+
+  one_row(bill_a) |>
+    rename(bill_actual = bill, eav_actual = eav) |>
+    left_join(one_row(bill_c) |> select(pin, bill_cf = bill, eav_cf = eav), by = "pin") |>
+    mutate(
+      pct_change = if_else(bill_actual > 0, 100 * (bill_cf / bill_actual - 1), NA_real_),
+      is_vacant  = class %in% counterfactual_class_list
+    )
+}
+
+pins_to_run <- pins_all$pin
+chunks <- split(pins_to_run, ceiling(seq_along(pins_to_run) / 25000))
+res <- map(chunks, run_bills) |> list_rbind()
+```
+
+As a check, bills calculated from unmodified inputs reproduce the 2025 bills stored in
+PTAXSIM [TODO: report the maximum difference from the baseline check in `counterfactual-data.R`].
+
+## Results
+
+```{r load-results}
+library(tidyverse)
+library(bit64)
+library(knitr)
+library(DT)
+
+to_num <- function(v) if (inherits(v, "integer64")) bit64::as.double.integer64(v) else as.numeric(v)
+
+res   <- read_rds("counterfactual_pin_results.rds") |> as_tibble()
+rates <- read_rds("counterfactual_taxcode_rates.rds") |> as_tibble() |> mutate(tax_code = as.character(tax_code))
+vac   <- read_rds("counterfactual_vacant_pins.rds") |> as_tibble()
+
+agency_actual <- read_rds("counterfactual_agency_actual.rds") |>
+  as_tibble() |>
+  mutate(across(c(agency_total_eav, agency_total_ext), to_num))
+agency_cf <- read_rds("counterfactual_agency_cf.rds") |>
+  as_tibble() |>
+  mutate(agency_total_eav = to_num(agency_total_eav))
+
+# Municipality = each tax code's agency with minor type "MUNI"
+muni <- agency_actual |>
+  filter(agency_minor_type == "MUNI") |>
+  group_by(tax_code) |>
+  summarise(muni = first(agency_name), .groups = "drop")
+
+res <- res |>
+  left_join(muni, by = "tax_code") |>
+  mutate(
+    muni = replace_na(muni, "NO MUNICIPALITY (UNINCORPORATED)"),
+    major_class = case_when(
+      str_sub(class, 1, 1) == "1" ~ "1 Vacant land",
+      str_sub(class, 1, 1) == "2" ~ "2 Residential",
+      str_sub(class, 1, 1) == "3" ~ "3 Apartments",
+      str_sub(class, 1, 1) == "5" ~ "5 Commercial/Industrial",
+      TRUE                        ~ "Other"
+    )
+  )
+
+res_major <- res |> filter(major_class != "Other")
+
+# Median bills and percent change, grouped by whatever variables are passed in
+summ <- function(df, ...) {
+  df |>
+    group_by(...) |>
+    summarise(
+      n             = n(),
+      median_actual = median(bill_actual),
+      median_cf     = median(bill_cf),
+      median_change = median(bill_cf - bill_actual),
+      median_pct    = median(pct_change, na.rm = TRUE),
+      .groups = "drop"
+    )
+}
+
+# Small helpers for writing numbers into the text
+pct <- function(x, d = 1) paste0(round(abs(x), d), "%")
+usd <- function(x) scales::dollar(abs(x), accuracy = 1)
+nice <- function(x) str_replace_all(str_to_title(x), " Of ", " of ")
+```
+
+### How vacant land assessments change
+
+```{r vacant-summary}
+vs <- vac |>
+  summarise(
+    `Vacant PINs`                       = n(),
+    `... in a TIF`                      = sum(in_tif),
+    `Total EAV, actual ($M)`            = sum(as.numeric(eav)) / 1e6,
+    `Total EAV, counterfactual ($M)`    = sum(as.numeric(eav_cf)) / 1e6,
+    `Gain added to agency bases ($M)`   = sum(base_gain) / 1e6,
+    `Gain going to TIF increments ($M)` = (sum(as.numeric(eav_cf) - as.numeric(eav)) - sum(base_gain)) / 1e6
+  )
+kable(vs, digits = 1, format.args = list(big.mark = ","))
+
+gain_base <- vs[[5]]
+gain_tif  <- vs[[6]]
+pct_tif_pins <- 100 * vs[[2]] / vs[[1]]
+pct_to_base  <- 100 * gain_base / (gain_base + gain_tif)
+```
+
+Raising the LOA from 10% to 25% multiplies vacant land AV and EAV by 2.5. Of the
+`r format(round((gain_base + gain_tif) / 1000, 2), nsmall = 2)` billion dollars of gained EAV,
+about `r round(pct_to_base)`% enters the base of taxing agencies. The rest is captured by TIF
+districts, because `r round(pct_tif_pins)`% of vacant PINs sit inside a TIF and the gain on
+those parcels goes to the increment above their frozen EAV. As a result, TIFs dampen the
+rate decreases that other taxpayers would see, since only the part of the gain that enters
+agency bases can spread the levy over a larger tax base.
+
+### Median bills by property class
+
+```{r county-class}
+class_tbl <- res_major |> summ(major_class) |> arrange(major_class)
+kable(class_tbl, digits = 1, format.args = list(big.mark = ","))
+
+cls <- function(c, col) class_tbl[[col]][class_tbl$major_class == c]
+```
+
+The median vacant land bill would rise by `r pct(cls("1 Vacant land", "median_pct"), 0)`, or
+`r usd(cls("1 Vacant land", "median_change"))`. Other property types would see a small
+decrease. The median residential bill would fall by `r pct(cls("2 Residential", "median_pct"), 2)`
+(`r usd(cls("2 Residential", "median_change"))`), the median apartment bill by
+`r pct(cls("3 Apartments", "median_pct"), 2)` (`r usd(cls("3 Apartments", "median_change"))`), and
+the median commercial and industrial bill by `r pct(cls("5 Commercial/Industrial", "median_pct"), 2)`
+(`r usd(cls("5 Commercial/Industrial", "median_change"))`).
+
+### Percent change in tax bills by municipality
+
+The table shows the median percent change in each property's tax bill, by municipality and
+property type. For residential and commercial properties, this equals the percent change in
+the tax rate, because only the rate changes for them. Vacant land also gets a larger assessment,
+so its bill changes by more than the rate does. Cells with fewer than 10 PINs are left blank.
+
+```{r muni}
+muni_tbl <- res_major |>
+  filter(major_class %in% c("1 Vacant land", "2 Residential", "5 Commercial/Industrial")) |>
+  summ(muni, major_class)
+
+# Percent change only: one column per property type
+muni_pct <- muni_tbl |>
+  filter(n >= 10) |>
+  select(muni, major_class, median_pct) |>
+  pivot_wider(names_from = major_class, values_from = median_pct) |>
+  rename(any_of(c(
+    "Municipality"           = "muni",
+    "Vacant land (% change)" = "1 Vacant land",
+    "Residential (% change)" = "2 Residential",
+    "Commercial (% change)"  = "5 Commercial/Industrial"
+  ))) |>
+  select(Municipality, `Vacant land (% change)`, `Residential (% change)`, `Commercial (% change)`)
+
+pct_cols <- setdiff(names(muni_pct), "Municipality")
+
+muni_pct |>
+  arrange(Municipality) |>
+  datatable(
+    rownames = FALSE,
+    filter = "top",
+    options = list(pageLength = 15, order = list(list(1, "desc")))
+  ) |>
+  formatRound(columns = pct_cols, digits = 2)
+```
+
+Click a column header to sort ascending or descending, shift-click to sort by more than one
+column, and use the boxes above each column to filter. The table opens sorted by the largest
+increase for vacant land.
+
+```{r muni-text, include=FALSE}
+top_vac <- muni_tbl |> filter(major_class == "1 Vacant land", n >= 10) |> slice_max(median_pct, n = 1, with_ties = FALSE)
+top_res <- muni_tbl |> filter(major_class == "2 Residential", n >= 10) |> slice_min(median_pct, n = 1, with_ties = FALSE)
+top_com <- muni_tbl |> filter(major_class == "5 Commercial/Industrial", n >= 10) |> slice_min(median_pct, n = 1, with_ties = FALSE)
+```
+
+Among municipalities with at least 10 PINs of a given type, the largest median increase for
+vacant land is in `r nice(top_vac$muni)` (`r pct(top_vac$median_pct, 0)`). The largest median
+decrease for residential bills is in `r nice(top_res$muni)` (`r pct(top_res$median_pct, 2)`), and the
+largest for commercial and industrial bills is in `r nice(top_com$muni)` (`r pct(top_com$median_pct, 2)`).
+Because a tax code's rate falls by the share of its base that vacant land adds, these are the
+places where vacant land makes up the largest part of the tax base.
+
+### How tax rates change
+
+Because the levy is fixed, each tax code's rate falls by the percent that its base grows.
+
+```{r rates}
+rates2 <- rates |>
+  left_join(muni, by = "tax_code") |>
+  arrange(pct_change)
+
+rates2 |>
+  select(tax_code, muni, tax_rate_actual, tax_rate_cf, pct_change) |>
+  slice_head(n = 10) |>
+  kable(digits = 3)
+
+top_tc <- rates2 |> slice_min(pct_change, n = 1, with_ties = FALSE)
+```
+
+The median tax code rate changes by `r round(median(rates$pct_change, na.rm = TRUE), 2)`%, and the
+largest decrease is `r round(min(rates$pct_change, na.rm = TRUE), 1)`%, in tax code
+`r top_tc$tax_code` (`r nice(top_tc$muni)`).
+
+```{r map-taxcode, eval=file.exists("map_taxcode_rate_change.png"), out.width="100%"}
+knitr::include_graphics("map_taxcode_rate_change.png")
+```
+
+#### Taxing agencies with the largest rate changes
+
+```{r agencies}
+ag <- agency_actual |>
+  distinct(agency_num, .keep_all = TRUE) |>
+  select(agency_num, agency_name, eav = agency_total_eav) |>
+  inner_join(
+    agency_cf |>
+      distinct(agency_num, .keep_all = TRUE) |>
+      select(agency_num, eav_cf = agency_total_eav),
+    by = "agency_num"
+  ) |>
+  # The levy is fixed, so an agency's rate changes by eav / eav_cf - 1
+  mutate(pct_change = 100 * (eav / eav_cf - 1)) |>
+  arrange(pct_change)
+
+ag |>
+  select(agency_name, pct_change) |>
+  slice_head(n = 5) |>
+  kable(digits = 2)
+
+ag_names <- ag |> slice_head(n = 3) |> pull(agency_name) |> nice()
+```
+
+The agencies with the largest rate decreases are `r ag_names[1]` (`r pct(ag$pct_change[1], 1)`),
+`r ag_names[2]` (`r pct(ag$pct_change[2], 1)`), and `r ag_names[3]` (`r pct(ag$pct_change[3], 1)`).
+These are agencies for which vacant land is a large share of the tax base, so the larger
+assessments spread their levy over a noticeably bigger base.
+
+### Residential and commercial bills by township
+
+```{r township-text, include=FALSE}
+read_tw <- function(f) {
+  if (!file.exists(f)) return(NULL)
+  read_csv(f, col_types = cols(township = col_character()), show_col_types = FALSE)
+}
+tw_txt <- function(tw, label) {
+  if (is.null(tw)) return(paste0("[TODO: run counterfactual-township-maps.R to describe ", label, " bills by township.]"))
+  lo <- slice_min(tw, median_change, n = 1, with_ties = FALSE)
+  hi <- slice_max(tw, median_change, n = 1, with_ties = FALSE)
+  sprintf("For %s properties, median bills fall by between %s (township %s) and %s (township %s).",
+          label, usd(hi$median_change), hi$township, usd(lo$median_change), lo$township)
+}
+tw_res_txt <- tw_txt(read_tw("summary_tables/township_residential_change.csv"), "residential")
+tw_com_txt <- tw_txt(read_tw("summary_tables/township_commercial_change.csv"),  "commercial")
+```
+
+```{r map-township-res, eval=file.exists("map_township_residential_change.png"), out.width="100%"}
+knitr::include_graphics("map_township_residential_change.png")
+```
+
+```{r map-township-com, eval=file.exists("map_township_commercial_change.png"), out.width="100%"}
+knitr::include_graphics("map_township_commercial_change.png")
+```
+
+Townships are identified by the first two digits of each tax code. `r tw_res_txt`
+`r tw_com_txt` The savings are largest where vacant land makes up a bigger share of the local
+tax base, and smallest in built-up areas where little vacant land exists to broaden the base.
+
+## Discussion
+
+These results indicate that raising the level of assessment for vacant land from 10% to 25%
+would substantially increase the tax burden of vacant land owners but give only small relief to
+everyone else. The median vacant land bill would rise by `r pct(cls("1 Vacant land", "median_pct"), 0)`
+(`r usd(cls("1 Vacant land", "median_change"))`), while the median residential bill would fall by
+`r pct(cls("2 Residential", "median_pct"), 2)` (`r usd(cls("2 Residential", "median_change"))`) and the
+median commercial and industrial bill by `r pct(cls("5 Commercial/Industrial", "median_pct"), 2)`
+(`r usd(cls("5 Commercial/Industrial", "median_change"))`).
+
+The relief is small for two reasons. Vacant land is a small share of the countywide tax base, so
+adding to it only slightly lowers the rates paid by everyone else. And about
+`r round(100 - pct_to_base)`% of the gained EAV falls inside TIF districts, where it goes to the
+increment instead of broadening the base. The effects are most noticeable in tax codes where
+vacant land makes up a larger share of the base, which are concentrated in a few municipalities.
+
+**What this means for different groups**
+
+- **Vacant land owners** would see a large increase in their bills, and the increase is
+  concentrated among owners in the industrial and outlying areas shown on the map above.
+- **Homeowners** would see small decreases, with the biggest savings in the municipalities and
+  tax codes where vacant land is a large share of the base.
+- **Commercial and industrial owners** would see decreases similar in percent terms to those of
+  homeowners, but larger in dollars because their bills are larger. Some commercial and industrial
+  owners also own vacant land, and for them the effect could go the other way.
+
+**Policy considerations**
+
+The analysis holds levies fixed, so it shows who pays more or less if the same dollars are
+collected. Whether the policy would be worth adopting depends on effects it doesn't model.
+Possible effects to examine in the literature on vacant land and land value taxes include:
+
+- **Incentives to develop or sell.** A higher tax on vacant land could encourage owners to build on
+  or sell parcels held for speculation, which could help neighborhoods with many vacant lots.
+- **Burdens on owners who cannot easily develop.** Owners of small, hard-to-build, or
+  inherited lots, community gardens, and land held for farming or open space could face higher
+  bills without being able to change the land's use.
+- **Uneven geography.** The change would fall hardest in the places with the most vacant land,
+  which may not be the places that benefit the most from the small decreases elsewhere.
+- **Agency responses.** If taxing agencies used the larger base to raise their levies rather than
+  lower their rates, homeowners and commercial owners would not see the decreases modeled here.
+
+[TODO: Add citations from the literature review on vacant land taxes and their effects.]
+
+### Assumptions and limitations
+
+- **Levies are held fixed.** Agencies do not raise their levies in response to the larger base.
+- **Only vacant land assessments change.** Exemptions, other classes' assessments, TIF
+  boundaries, and frozen EAVs are unchanged, and there are no behavioral responses such as
+  development or sale of vacant parcels.
+- **TIF treatment.** Gained EAV in a TIF is assumed to go entirely to the increment above the
+  frozen EAV. [TODO: note any differences from the class 212 analysis (issue 349).]
+- **Class definition.** Classes 100 and 190 are treated as vacant land. Class 190 (minor
+  improvement on vacant land) accounts for
+  `r round(100 * mean(vac$class == "190"))`% of vacant PINs and
+  `r round(100 * sum(as.numeric(vac$eav_cf)[vac$class == "190"] - as.numeric(vac$eav)[vac$class == "190"]) / sum(as.numeric(vac$eav_cf) - as.numeric(vac$eav)))`% of
+  the gained EAV. Rerunning the analysis with `counterfactual_class_list <- "100"` tests the
+  sensitivity of the results to this choice.
+- **Municipality** is each tax code's agency of minor type `MUNI`. Tax codes with none are
+  labeled as having no municipality.
+- **Medians.** Municipality and class figures are medians of each PIN's bill or percent change.
+  Groups with fewer than 10 PINs are not shown.
+
+## Next steps
+
+- **TIF revenue:** Which TIFs would gain the most revenue from the LOA change, and by how much?
+- **Agency revenue:** If agencies kept their prior-year rate on the added EAV, how much additional
+  revenue could each collect?
+- **Policy research:** Review the literature on vacant land taxes and their effects.
+- **Other years:** Rerun the analysis for other tax years by changing `tax_year` and the database file.
