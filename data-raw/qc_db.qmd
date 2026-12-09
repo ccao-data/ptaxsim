@@ -1,0 +1,1634 @@
+---
+title: "PTAXSIM database QC"
+subtitle: "`r params$new_version` vs. `r params$old_version`"
+date: today
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    number-sections: true
+    code-fold: true
+    code-summary: "Show code"
+    embed-resources: true
+    page-layout: full
+execute:
+  message: false
+  # Results are cached in data-raw/qc_db_cache/. See the setup chunk for the
+  # conditions that invalidate the cache
+  cache: true
+knitr:
+  opts_knit:
+    # Run all code from the root of the repository
+    root.dir: ".."
+  opts_chunk:
+    # Tables and flags are emitted as Markdown by show() and flag()
+    results: asis
+    # Re-run cached chunks when the objects they depend on change
+    autodep: true
+params:
+  old_version: "2024.0.0"
+  new_version: "2025.0.0"
+  # Percent change threshold above which a year-over-year change in a summary
+  # statistic is flagged for review
+  pct_change_threshold: 0.10
+  # Tolerance used when comparing floating point columns between DB versions
+  float_tol: 1e-9
+  # Number of random PINs per year to use for tax bill accuracy checks
+  n_accuracy_pins: 100000
+---
+
+```{=html}
+<style>
+  .wide-table table { display: block; overflow-x: auto; white-space: nowrap; }
+  td:has(.highlight) { background-color: #f8d7da; }
+</style>
+```
+
+This document performs QC on a new release of the PTAXSIM database. It
+compares:
+
+1. The newest year of data in the new DB against the prior year, looking for
+   large shifts, missing/new keys, and broken relationships between tables
+2. All prior years of data in the new DB against the same years in the
+   previous DB release, to ensure that nothing unexpectedly changed
+
+<!--
+To run, download and decompress both database versions into the root of the
+repository, e.g.:
+
+```bash
+for v in 2024.0.0 2025.0.0; do
+  curl -O https://ccao-data-public-us-east-1.s3.amazonaws.com/ptaxsim/ptaxsim-$v.db.bz2
+  bzip2 -d ptaxsim-$v.db.bz2
+done
+```
+
+Then render this document from the root of the repository, optionally passing
+the database versions as parameters:
+
+```bash
+quarto render data-raw/qc_db.qmd \
+  -P old_version:2024.0.0 \
+  -P new_version:2025.0.0
+```
+
+Rendering takes ~3-5 minutes, mostly due to the PIN-level comparisons.
+
+Chunk results are cached in data-raw/qc_db_cache/, so subsequent renders only
+re-run chunks whose code changed. The cache is automatically invalidated when
+the parameters, the DB files, the setup chunk, or the package code in R/
+change. To force a full re-run, pass --cache-refresh to quarto render.
+-->
+
+```{r libraries}
+#| cache: false
+#| echo: false
+#| warning: false
+library(DBI)
+library(dplyr)
+library(ggplot2)
+library(glue)
+library(purrr)
+library(stringr)
+library(tidyr)
+```
+
+```{r setup}
+#| cache: false
+#| echo: false
+options(dplyr.summarise.inform = FALSE, scipen = 99)
+
+old_version <- params$old_version
+new_version <- params$new_version
+old_db_path <- glue("ptaxsim-{old_version}.db")
+new_db_path <- glue("ptaxsim-{new_version}.db")
+pct_change_threshold <- params$pct_change_threshold
+float_tol <- params$float_tol
+n_accuracy_pins <- params$n_accuracy_pins
+
+conn <- dbConnect(RSQLite::SQLite(), new_db_path, bigint = "numeric")
+invisible(dbExecute(conn, glue("ATTACH DATABASE '{old_db_path}' AS old")))
+
+# Use the package code from this branch, pointed at the new DB, for tax bill
+# accuracy checks. The lookup functions look for a global connection named
+# ptaxsim_db_conn
+pkgload::load_all(".", quiet = TRUE)
+ptaxsim_db_conn <- dbConnect(RSQLite::SQLite(), new_db_path, bigint = "numeric")
+
+# Invalidate all cached chunks if the parameters, DB files, package code, or
+# this chunk's code (which defines the helper functions) change
+knitr::opts_chunk$set(cache.extra = list(
+  params,
+  file.info(c(old_db_path, new_db_path))[, c("size", "mtime")],
+  tools::md5sum(list.files("R", full.names = TRUE)),
+  knitr::knit_code$get("setup")
+))
+
+new_year <- dbGetQuery(conn, "SELECT data_year_max FROM main.metadata")[[1]]
+prev_year <- new_year - 1
+
+# Helper function for running queries
+q <- function(sql, .envir = parent.frame()) {
+  as_tibble(dbGetQuery(conn, glue(sql, .envir = .envir)))
+}
+
+# Format numbers with thousands separators, at most 3 decimal places, and no
+# trailing zeros
+fmt_num <- function(x, big.mark = ",") {
+  out <- formatC(
+    round(x, 3),
+    format = "f", digits = 3, drop0trailing = TRUE, big.mark = big.mark
+  )
+  out[out == "-0"] <- "0"
+  out[is.na(x)] <- NA
+  out
+}
+
+# Columns containing shares (0-1) that should be displayed as percentages.
+# tax_code_distribution_pct is already stored as a percentage (0-100)
+is_pct_col <- function(name) {
+  grepl("^pct_|_pct$", name) & name != "tax_code_distribution_pct"
+}
+
+# Print a data frame as a Markdown table. Returns the full input invisibly so
+# that it can be used in the middle of a pipeline.
+#
+# - highlight: named list of predicate functions, keyed by the column to
+#   highlight. Each predicate is called with the whole (unformatted) data
+#   frame and returns TRUE for each row whose cell should be highlighted
+# - wide: if TRUE, the table scrolls horizontally instead of wrapping its cell
+#   contents
+# - no_rows_msg: message to print instead of a table when x has no rows
+show <- function(
+  x, n = 50, highlight = list(), wide = TRUE, no_rows_msg = "*No rows*"
+) {
+  total <- nrow(x)
+  if (total == 0) {
+    cat("\n", no_rows_msg, "\n\n", sep = "")
+  } else {
+    out <- if (is.finite(n)) head(x, n) else x
+    is_num <- map_lgl(out, is.numeric)
+    hl <- imap(highlight, \(f, col) {
+      res <- f(out)
+      stopifnot(
+        "highlight must return one value per row" = length(res) == nrow(out)
+      )
+      coalesce(res, FALSE)
+    })
+    out <- out %>%
+      mutate(
+        across(
+          where(is.numeric),
+          \(v) if (is_pct_col(cur_column())) {
+            if_else(is.na(v), NA_character_, paste0(fmt_num(v * 100), "%"))
+          } else {
+            # Years shouldn't get thousands separators
+            fmt_num(v, big.mark = if (grepl("year", cur_column())) "" else ",")
+          }
+        )
+      )
+    for (col in names(hl)) {
+      out[[col]] <- if_else(
+        hl[[col]], glue('<span class="highlight">{out[[col]]}</span>'),
+        out[[col]]
+      )
+    }
+    if (wide) cat("\n::: {.wide-table}\n")
+    cat(
+      "\n",
+      knitr::kable(out, format = "pipe", align = if_else(is_num, "r", "l")),
+      "\n",
+      sep = "\n"
+    )
+    if (wide) cat("\n:::\n\n")
+    if (total > nrow(out)) {
+      cat(glue("*Showing {nrow(out)} of {total} rows*"), "\n\n")
+    }
+  }
+  invisible(x)
+}
+
+# Collect any issues found so they can be summarized at the end of the
+# document. Flags are stored in a global variable per chunk (qc_flags_<label>)
+# because knitr saves globals created by a chunk to the cache and restores them
+# when the chunk is skipped, which it wouldn't do for modifications to a single
+# shared variable
+flag <- function(check, detail, callout = TRUE) {
+  var <- paste0("qc_flags_", knitr::opts_current$get("label"))
+  env <- knitr::knit_global()
+  prev <- get0(var, envir = env, inherits = FALSE)
+  new <- tibble(check = check, detail = as.character(detail))
+  assign(var, bind_rows(prev, new), envir = env)
+  if (!callout) {
+    return(invisible())
+  }
+  cat(glue(
+    "\n\n::: {{.callout-warning appearance=\"simple\"}}\n",
+    "**{check}**: {detail}\n",
+    ":::\n\n"
+  ))
+}
+flag_if_rows <- function(df, check) {
+  if (nrow(df) > 0) flag(check, glue("{nrow(df)} row(s)"))
+  invisible(df)
+}
+
+tables <- q("
+  SELECT name FROM main.sqlite_master
+  WHERE type = 'table' AND name != 'metadata'
+  ORDER BY name
+")$name
+
+col_info <- function(table, schema = "main") {
+  q("PRAGMA {schema}.table_info({table})") %>%
+    transmute(
+      name,
+      type = toupper(type),
+      pk = pk > 0,
+      is_numeric = grepl("INT|DOUBLE|REAL|BOOL", type),
+      is_float = grepl("DOUBLE|REAL", type)
+    )
+}
+
+has_year <- function(table) "year" %in% col_info(table)$name
+
+pk_cols <- function(table) {
+  ci <- q("PRAGMA main.table_info({table})")
+  ci$name[ci$pk > 0][order(ci$pk[ci$pk > 0])]
+}
+```
+
+# Metadata and schema
+
+## Metadata
+
+```{r metadata}
+full_join(
+  q("SELECT * FROM old.metadata") %>%
+    mutate(across(everything(), as.character)) %>%
+    pivot_longer(everything(), names_to = "field", values_to = "old"),
+  q("SELECT * FROM main.metadata") %>%
+    mutate(across(everything(), as.character)) %>%
+    pivot_longer(everything(), names_to = "field", values_to = "new"),
+  by = "field"
+) %>%
+  show(wide = FALSE)
+```
+
+## Table existence
+
+```{r table_existence}
+old_tables <- q("
+  SELECT name FROM old.sqlite_master WHERE type = 'table'
+")$name
+if (!setequal(old_tables, c(tables, "metadata"))) {
+  flag(
+    "Table list changed",
+    paste(symdiff(old_tables, c(tables, "metadata")), collapse = ", ")
+  )
+} else {
+  cat("✅ Same tables in both DBs\n")
+}
+```
+
+## Column differences
+
+If a column has a `pk_{old|new}` value of 1, it means that the column is part
+of its table's primary key. A value of 0 means it is not part of the primary
+key.
+
+```{r column_differences}
+schema_diff <- map_dfr(tables, function(t) {
+  cols <- c("name", "type", "notnull", "pk")
+  full_join(
+    q("PRAGMA old.table_info({t})")[cols],
+    q("PRAGMA main.table_info({t})")[cols],
+    by = "name",
+    suffix = c("_old", "_new")
+  ) %>%
+    filter(
+      type_old %in% NA | type_new %in% NA | type_old != type_new |
+        notnull_old != notnull_new | pk_old != pk_new
+    ) %>%
+    mutate(table = t, .before = 1)
+})
+show(schema_diff)
+```
+
+## Table DDL differences
+
+If any tables have different DDL, make sure that we intended to change those
+table definitions.
+
+```{r ddl_differences}
+ddl_diff <- full_join(
+  q("SELECT name, sql AS sql_old FROM old.sqlite_master WHERE type='table'"),
+  q("SELECT name, sql AS sql_new FROM main.sqlite_master WHERE type='table'"),
+  by = "name"
+) %>%
+  filter(sql_old %in% NA | sql_new %in% NA | sql_old != sql_new)
+if (nrow(ddl_diff) > 0) {
+  cat(
+    "⚠️ Tables with changed DDL:",
+    paste0("`", ddl_diff$name, "`", collapse = ", "),
+    "\n"
+  )
+} else {
+  cat("✅ Tables have identical DDL")
+}
+```
+
+## Foreign key violations in new DB
+
+```{r fk_violations}
+fk_check <- q("PRAGMA main.foreign_key_check")
+show(
+  count(fk_check, table, parent),
+  no_rows_msg = "✅ No foreign key violations"
+)
+```
+
+# Row counts
+
+```{r row_counts}
+row_counts <- map_dfr(tables, function(t) {
+  yr <- if (has_year(t)) "year" else "NULL"
+  full_join(
+    q("SELECT {yr} AS year, COUNT(*) AS n_old FROM old.{t} GROUP BY 1"),
+    q("SELECT {yr} AS year, COUNT(*) AS n_new FROM main.{t} GROUP BY 1"),
+    by = "year"
+  ) %>%
+    mutate(table = t, .before = 1)
+}) %>%
+  mutate(diff = coalesce(n_new, 0L) - coalesce(n_old, 0L))
+```
+
+## Row counts for tables without a year column
+
+```{r row_counts_no_year}
+row_counts %>%
+  filter(is.na(year)) %>%
+  select(-year) %>%
+  show()
+```
+
+## Row counts by year (new DB)
+
+```{r row_counts_wide}
+row_counts %>%
+  filter(!is.na(year)) %>%
+  select(table, year, n_new) %>%
+  pivot_wider(names_from = table, values_from = n_new, values_fill = 0L) %>%
+  arrange(year) %>%
+  show(
+    highlight = list(
+      agency = \(df) df$year >= 2006 & df$agency == 0,
+      agency_fund = \(df) df$year >= 2006 & df$agency_fund == 0,
+      # We expect cpi to be missing for the current year
+      cpi = \(df) df$year >= 1992 & df$year < new_year & df$cpi == 0,
+      pin = \(df) df$year >= 2006 & df$pin == 0,
+      pin_tif_distribution = \(df) df$year >= 2024 & df$pin_tif_distribution == 0,
+      tax_code = \(df) df$year >= 2006 & df$tax_code == 0,
+      tif = \(df) df$year >= 2006 & df$tif == 0,
+      tif_crosswalk = \(df) df$year >= 2006 & df$tif_crosswalk == 0,
+      tif_distribution = \(df) df$year >= 2006 & df$tif_distribution == 0
+    )
+  )
+```
+
+## Prior-year row counts that differ between old and new DB
+
+```{r row_counts_diff}
+row_counts %>%
+  filter(diff != 0, !is.na(year) & year < new_year) %>%
+  show(no_rows_msg = "✅ Prior year row counts match")
+```
+
+## Tables with no `r new_year` data
+
+`cpi` is excluded since its year column is the CPI year, not the levy year. It
+is checked separately below.
+
+```{r missing_new_year}
+row_counts %>%
+  filter(!is.na(year), table != "cpi") %>%
+  group_by(table) %>%
+  filter(!any(year == new_year)) %>%
+  distinct(table) %>%
+  show(no_rows_msg = "✅ All tables contain data")
+```
+
+# `r new_year` vs. `r prev_year` (new DB)
+
+## Column-level summary stats
+
+For each table with a year column, compute summary stats for every numeric
+column for the last two years and flag large changes.
+
+```{r yoy_stats}
+yoy_stats <- map_dfr(keep(tables, has_year), function(t) {
+  ci <- col_info(t) %>% filter(name != "year")
+  num_cols <- ci$name[ci$is_numeric]
+  exprs <- c(
+    "COUNT(*) AS n__rows",
+    glue("SUM({ci$name} IS NULL) AS nulls__{ci$name}"),
+    glue("SUM({num_cols}) AS sum__{num_cols}"),
+    glue("AVG({num_cols}) AS mean__{num_cols}"),
+    glue("MIN({num_cols}) AS min__{num_cols}"),
+    glue("MAX({num_cols}) AS max__{num_cols}"),
+    glue("SUM({num_cols} = 0) AS zeros__{num_cols}")
+  )
+  q("
+    SELECT year, {paste(exprs, collapse = ', ')}
+    FROM main.{t}
+    WHERE year IN ({prev_year}, {new_year})
+    GROUP BY year
+  ") %>%
+    mutate(across(everything(), as.numeric)) %>%
+    pivot_longer(-year, names_to = c("stat", "column"), names_sep = "__") %>%
+    pivot_wider(names_from = year, names_prefix = "y") %>%
+    mutate(table = t, .before = 1)
+}) %>%
+  rename(prev = !!glue("y{prev_year}"), new = !!glue("y{new_year}")) %>%
+  mutate(
+    abs_change = new - prev,
+    pct_change = if_else(prev == 0, NA_real_, (new - prev) / abs(prev))
+  )
+```
+
+### Summary stats for all numeric cols
+
+This table shows all numeric columns for the sake of completeness. To see only
+the columns that changed by more than `r pct_change_threshold * 100`%, skip to
+the next section.
+
+```{r yoy_stats_all}
+yoy_stats %>%
+  filter(stat %in% c("n", "sum", "mean")) %>%
+  select(table, column, stat, prev, new, pct_change) %>%
+  show(
+    n = Inf,
+    highlight = list(
+      pct_change = \(df) abs(df$pct_change) > pct_change_threshold
+    )
+  )
+```
+
+### Summary stats that changed >`r pct_change_threshold * 100`% YoY
+
+This table is sorted from largest to smallest percent change.
+
+```{r yoy_stats_flags}
+yoy_stats %>%
+  filter(
+    stat %in% c("n", "sum", "mean"),
+    abs(pct_change) > pct_change_threshold | (prev == 0 & new != 0)
+  ) %>%
+  arrange(desc(abs(pct_change))) %>%
+  select(table, column, stat, prev, new, pct_change) %>%
+  show(
+    n = Inf,
+    highlight = list(
+      pct_change = \(df) abs(df$pct_change) > pct_change_threshold
+    ),
+    no_rows_msg = "✅ No large changes"
+  )
+```
+
+### Null counts that changed YoY
+
+Columns that previously had no nulls are highlighted, since these are more
+likely to indicate errors requiring investigation.
+
+```{r yoy_nulls}
+yoy_stats %>%
+  filter(stat == "nulls", coalesce(prev, 0) != coalesce(new, 0)) %>%
+  select(table, column, prev, new) %>%
+  show(
+    n = Inf,
+    highlight = list(
+      prev = \(df) df$prev == 0 & df$new > 0,
+      new = \(df) df$prev == 0 & df$new > 0
+    ),
+    no_rows_msg = "✅ No null counts changed"
+  )
+```
+
+### Zero-value counts that changed by >25% YoY
+
+```{r yoy_zeros}
+yoy_stats %>%
+  filter(stat == "zeros", abs(pct_change) > 0.25 | (prev == 0 & new > 0)) %>%
+  select(table, column, prev, new, pct_change) %>%
+  show(
+    n = Inf,
+    no_rows_msg = "✅ No zero-value counts changed by >25%"
+  )
+```
+
+### Min and max values
+
+```{r yoy_min_max}
+yoy_stats %>%
+  filter(stat %in% c("min", "max")) %>%
+  select(table, column, stat, prev, new) %>%
+  pivot_wider(names_from = stat, values_from = c(prev, new)) %>%
+  select(table, column, prev_min, new_min, prev_max, new_max) %>%
+  show(
+    n = Inf,
+    highlight = list(
+      prev_min = \(df) df$prev_min != df$new_min,
+      new_min = \(df) df$prev_min != df$new_min,
+      prev_max = \(df) df$prev_max != df$new_max,
+      new_max = \(df) df$prev_max != df$new_max
+    )
+  )
+```
+
+## Malformed key values
+
+These important values are the wrong length.
+
+```{r key_formats}
+key_formats <- tribble(
+  ~table, ~column,
+  "agency", "agency_num",
+  "agency_fund", "agency_num",
+  "tax_code", "agency_num",
+  "tax_code", "tax_code_num",
+  "pin", "pin",
+  "pin", "tax_code_num",
+  "pin", "class",
+  "tif", "agency_num",
+  "tif_distribution", "tax_code_num",
+  "pin_tif_distribution", "tax_code_num"
+) %>%
+  mutate(
+    # Key lengths come from the declared column types, e.g. varchar(9)
+    n_digits = map2_int(table, column, \(table, column) {
+      q("PRAGMA main.table_info({table})") %>%
+        filter(name == column) %>%
+        pull(type) %>%
+        str_extract("\\d+") %>%
+        as.integer()
+    })
+  )
+stopifnot(
+  "Every key column must declare a length" = !anyNA(key_formats$n_digits)
+)
+malformed_keys <- pmap_dfr(key_formats, \(table, column, n_digits) {
+  q("
+    SELECT '{table}' AS tbl, '{column}' AS col, year, {column} AS value,
+      COUNT(*) AS n
+    FROM main.{table}
+    WHERE {column} NOT GLOB '{strrep('[0-9]', n_digits)}'
+    GROUP BY year, {column}
+  ") %>%
+    mutate(
+      across(c(tbl, col, value), as.character),
+      across(c(year, n), as.numeric)
+    )
+})
+
+show(malformed_keys, no_rows_msg = "✅ No malformed keys")
+```
+
+## Small lookup tables
+
+These tables are small so it's easy to spot-check them for recent years.
+
+### `eq_factor` (last 5 years)
+
+```{r eq_factor}
+show(q("SELECT * FROM main.eq_factor ORDER BY year DESC LIMIT 5"))
+```
+
+### `cpi` (last 5 levy years)
+
+```{r cpi}
+show(q("SELECT * FROM main.cpi ORDER BY levy_year DESC LIMIT 5"))
+if (nrow(q("SELECT * FROM main.cpi WHERE levy_year = {new_year}")) == 0) {
+  flag("Missing CPI", glue("No cpi row for levy_year {new_year}"))
+}
+```
+
+## `agency`
+
+QC checks for the `agency` table.
+
+### Agencies added or dropped in `r new_year`
+
+#### Total counts
+
+```{r agency_churn_total}
+agency_churn <- q("
+  SELECT
+    COALESCE(n.agency_num, p.agency_num) AS agency_num,
+    i.agency_name,
+    i.major_type,
+    i.minor_type,
+    CASE WHEN p.agency_num IS NULL THEN '➕ added' ELSE '❌ dropped' END AS status,
+    COALESCE(n.total_final_levy, p.total_final_levy) AS total_final_levy
+  FROM (SELECT * FROM main.agency WHERE year = {new_year}) n
+  FULL OUTER JOIN (SELECT * FROM main.agency WHERE year = {prev_year}) p
+    ON n.agency_num = p.agency_num
+  LEFT JOIN main.agency_info i
+    ON COALESCE(n.agency_num, p.agency_num) = i.agency_num
+  WHERE n.agency_num IS NULL
+    OR p.agency_num IS NULL
+  ORDER BY status, agency_num
+")
+show(count(agency_churn, status, major_type))
+```
+
+#### Details
+
+```{r agency_churn_detail}
+agency_churn %>%
+  relocate(status) %>%
+  show(n = 100)
+```
+
+### Largest YoY changes in `total_final_levy` and EAV
+
+Limited to agencies with a prior-year levy over $1M.
+
+#### Total levy
+
+```{r agency_yoy_levy}
+agency_yoy <- q("
+  SELECT
+    n.agency_num,
+    i.agency_name,
+    i.minor_type,
+    p.total_final_levy AS levy_prev,
+    n.total_final_levy AS levy_new,
+    p.total_final_rate AS rate_prev,
+    n.total_final_rate AS rate_new,
+    p.cty_cook_eav AS eav_prev,
+    n.cty_cook_eav AS eav_new
+  FROM main.agency n
+  INNER JOIN main.agency p
+    ON n.agency_num = p.agency_num
+    AND n.year = {new_year}
+    AND p.year = {prev_year}
+  LEFT JOIN main.agency_info i
+    ON n.agency_num = i.agency_num
+") %>%
+  mutate(
+    levy_pct = (levy_new - levy_prev) / levy_prev,
+    rate_pct = (rate_new - rate_prev) / rate_prev,
+    eav_pct = (eav_new - eav_prev) / eav_prev
+  )
+
+agency_yoy %>%
+  filter(levy_prev > 1e6) %>%
+  arrange(desc(abs(levy_pct))) %>%
+  select(agency_num, agency_name, levy_prev, levy_new, levy_pct) %>%
+  show(n = 20)
+```
+
+#### EAV
+
+```{r agency_yoy_eav}
+agency_yoy %>%
+  filter(levy_prev > 1e6) %>%
+  arrange(desc(abs(eav_pct))) %>%
+  select(agency_num, agency_name, eav_prev, eav_new, eav_pct) %>%
+  show(n = 20)
+```
+
+### Distribution of YoY levy % change (agencies w/ levy > $1M)
+
+The X-axis in this chart is limited to the 1st-99th percentile of agencies in
+order to remove outliers that would otherwise squash the distribution. To review
+those outliers, see the table in the section above.
+
+```{r agency_levy_dist}
+#| fig-height: 4
+levy_pct <- agency_yoy %>%
+  filter(levy_prev > 1e6) %>%
+  pull(levy_pct)
+levy_pct_range <- quantile(levy_pct, c(0.01, 0.99), na.rm = TRUE)
+n_dropped <- sum(levy_pct < levy_pct_range[1] | levy_pct > levy_pct_range[2],
+  na.rm = TRUE
+)
+levy_pct_median <- median(levy_pct, na.rm = TRUE)
+
+ggplot(tibble(levy_pct), aes(x = levy_pct)) +
+  geom_histogram(bins = 50, fill = "steelblue", color = "white") +
+  geom_vline(xintercept = levy_pct_median, linetype = "dashed") +
+  annotate(
+    "text",
+    x = levy_pct_median, y = Inf, vjust = 1, hjust = -0.1,
+    label = glue("Median: {scales::percent(levy_pct_median, accuracy = 0.1)}")
+  ) +
+  coord_cartesian(xlim = levy_pct_range) +
+  scale_x_continuous(labels = scales::label_percent()) +
+  labs(
+    x = glue("YoY levy % change ({prev_year} to {new_year})"),
+    y = "Agencies"
+  ) +
+  theme_minimal()
+```
+
+### Agencies missing from `agency_info`
+
+```{r agency_missing_info}
+missing_agencies <- q("
+  SELECT a.year, a.agency_num
+  FROM main.agency a
+  LEFT JOIN main.agency_info i ON a.agency_num = i.agency_num
+  WHERE i.agency_num IS NULL AND a.year = {new_year}
+")
+show(missing_agencies, no_rows_msg = "✅ No missing agencies")
+```
+
+## `agency_fund`
+
+QC checks for the `agency_fund` table.
+
+### Summed fund levies and rates vs. agency totals
+
+Check if an agency's fund-level numbers add up to its overall numbers in the
+past two years:
+
+- `n_no_funds`: Count of agencies without any funds.
+- `n_levy_rounding_diff`: Count of agencies with a difference <$10 between
+  the agency levy and the sum of fund levies.
+- `n_levy_mismatch`: Count of agencies with a difference >$10 between
+  the agency levy and the sum of fund levies.
+- `n_levy_plus_loss_mismatch`: Count of agencies with a difference >$10 between
+  the agency levy-plus-loss and the sum of fund levies-plus-loss.
+- `n_rate_mismatch`: Count of agencies with a difference >0.1% between
+  the agency rate and the sum of fund rates.
+
+```{r fund_recon}
+fund_recon <- q("
+  SELECT
+    a.year,
+    a.agency_num,
+    i.agency_name,
+    a.total_final_levy AS agency_total_final_levy,
+    f.fund_final_levy,
+    a.total_final_rate AS agency_total_final_rate,
+    f.fund_final_rate,
+    a.total_levy AS agency_total_levy,
+    f.fund_levy_plus_loss
+  FROM main.agency a
+  LEFT JOIN (
+    SELECT
+      year,
+      agency_num,
+      SUM(final_levy) AS fund_final_levy,
+      SUM(final_rate) AS fund_final_rate,
+      SUM(levy_plus_loss) AS fund_levy_plus_loss
+    FROM main.agency_fund
+    GROUP BY year, agency_num
+  ) f
+    ON a.year = f.year
+    AND a.agency_num = f.agency_num
+  LEFT JOIN main.agency_info i
+    ON a.agency_num = i.agency_num
+  WHERE a.year IN ({prev_year}, {new_year})
+")
+fund_recon %>%
+  group_by(year) %>%
+  summarize(
+    n_agencies = n(),
+    n_no_funds = sum(is.na(fund_final_levy)),
+    n_levy_rounding_diff = sum(
+      between(abs(agency_total_final_levy - fund_final_levy), 1, 10),
+      na.rm = TRUE
+    ),
+    n_levy_mismatch = sum(
+      abs(agency_total_final_levy - fund_final_levy) > 10,
+      na.rm = TRUE
+    ),
+    n_levy_plus_loss_mismatch = sum(
+      abs(agency_total_levy - fund_levy_plus_loss) > 10,
+      na.rm = TRUE
+    ),
+    n_rate_mismatch = sum(abs(agency_total_final_rate - fund_final_rate) > 0.001,
+      na.rm = TRUE
+    )
+  ) %>%
+  show(
+    highlight = list(
+      # Flag if a year is missing agencies
+      n_agencies = \(df) df$n_agencies == 0,
+      n_no_funds = \(df) df$n_no_funds > 0,
+      n_levy_rounding_diff = \(df) df$n_levy_rounding_diff > 0,
+      n_levy_mismatch = \(df) df$n_levy_mismatch > 0,
+      n_levy_plus_loss_mismatch = \(df) df$n_levy_plus_loss_mismatch > 0,
+      n_rate_mismatch = \(df) df$n_rate_mismatch > 0
+    )
+  )
+```
+
+#### Current-year agencies with mismatches >$10 or >0.1%
+
+```{r fund_recon_bad}
+fund_recon_bad <- fund_recon %>%
+  filter(
+    year == new_year,
+    abs(agency_total_final_levy - fund_final_levy) > 10 |
+      abs(agency_total_levy - fund_levy_plus_loss) > 10 |
+      abs(agency_total_final_rate - fund_final_rate) > 0.001
+  )
+show(
+  fund_recon_bad,
+  no_rows_msg = "✅ No mismatches in the current year"
+)
+```
+
+### Funds missing from `agency_fund_info`
+
+```{r fund_missing_info}
+fund_missing_info <- q("
+  SELECT f.year, COUNT(*) AS n
+  FROM main.agency_fund f
+  LEFT JOIN main.agency_fund_info fi
+    ON f.agency_num = fi.agency_num AND f.fund_num = fi.fund_num
+  WHERE fi.fund_num IS NULL
+  GROUP BY f.year
+")
+
+show(fund_missing_info, no_rows_msg = "✅ No funds missing info")
+```
+
+### All-zero funds
+
+Counts of funds where all levy values are 0.
+
+```{r fund_all_zero}
+q("
+  SELECT
+    year,
+    SUM(
+      levy = 0 AND levy_plus_loss = 0 AND max_levy = 0 AND final_levy = 0
+      AND final_rate = 0
+    ) AS n_all_zero,
+    COUNT(DISTINCT fund_num) AS n_distinct_funds
+  FROM main.agency_fund
+  WHERE year >= {new_year - 3}
+  GROUP BY year
+") %>%
+  show()
+```
+
+## `tax_code`
+
+QC checks for the `tax_code` table.
+
+### Tax codes added and dropped YoY
+
+```{r tax_code_churn}
+q("
+  SELECT
+    SUM(p.tax_code_num IS NULL) AS n_added,
+    SUM(n.tax_code_num IS NULL) AS n_dropped
+  FROM (
+    SELECT DISTINCT tax_code_num
+    FROM main.tax_code
+    WHERE year = {new_year}
+  ) n
+  FULL OUTER JOIN (
+    SELECT DISTINCT tax_code_num
+    FROM main.tax_code
+    WHERE year = {prev_year}
+  ) p
+    ON n.tax_code_num = p.tax_code_num
+") %>%
+  show()
+```
+
+### `tax_code_rate` vs. sum of `agency_rate`
+
+Tax codes where the rate is inconsistent, or the rate doesn't match
+the sum of agencies' `agency_rate` values.
+
+```{r tax_code_rate}
+tc_rate <- q("
+  SELECT
+    year,
+    tax_code_num,
+    MIN(tax_code_rate) AS min_tc_rate,
+    MAX(tax_code_rate) AS max_tc_rate,
+    SUM(agency_rate) AS sum_agency_rate
+  FROM main.tax_code
+  WHERE year IN ({prev_year}, {new_year})
+  GROUP BY year, tax_code_num
+") %>%
+  filter(
+    year == new_year,
+    min_tc_rate != max_tc_rate | abs(max_tc_rate - sum_agency_rate) > 0.001
+  ) %>%
+  show(
+    highlight = list(
+      min_tc_rate = \(df) df$min_tc_rate != df$max_tc_rate,
+      max_tc_rate = \(df) df$min_tc_rate != df$max_tc_rate | abs(df$max_tc_rate - df$sum_agency_rate) > 0.001,
+      sum_agency_rate = \(df) abs(df$max_tc_rate - df$sum_agency_rate) > 0.001
+    ),
+    no_rows_msg = "✅ All tax code rates match"
+  )
+```
+
+### `agency_rate` vs. `agency.total_final_rate`
+
+Agencies where the rate is inconsistent across tax codes, or where the tax
+code agency rate does not match the `agency` table.
+
+```{r tax_code_agency_rate}
+q("
+  SELECT
+    t.year,
+    t.agency_num,
+    i.agency_name,
+    MIN(t.agency_rate) AS min_rate,
+    MAX(t.agency_rate) AS max_rate,
+    a.total_final_rate
+  FROM main.tax_code t
+  LEFT JOIN main.agency a
+    ON t.year = a.year
+    AND t.agency_num = a.agency_num
+  LEFT JOIN main.agency_info i
+    ON t.agency_num = i.agency_num
+  WHERE t.year = {new_year}
+  GROUP BY t.year, t.agency_num
+  HAVING a.total_final_rate IS NULL
+    OR ABS(MAX(t.agency_rate) - a.total_final_rate) > 0.001
+    OR MIN(t.agency_rate) != MAX(t.agency_rate)
+") %>%
+  show(
+    highlight = list(
+      min_rate = \(df) df$min_rate != df$max_rate,
+      max_rate = \(df) df$min_rate != df$max_rate | abs(df$max_rate - df$total_final_rate) > 0.001,
+      total_final_rate = \(df) is.na(df$total_final_rate) | abs(df$max_rate - df$total_final_rate) > 0.001,
+    ),
+    no_rows_msg = "✅ All agency rates match"
+  )
+```
+
+### Agencies in `agency` table but not in `tax_code`
+
+These are probably fine to ignore as long as the agency levy is 0.
+
+```{r tax_code_missing_agencies}
+q("
+  SELECT
+    a.year,
+    a.agency_num,
+    i.agency_name,
+    a.total_final_levy
+  FROM main.agency a
+  LEFT JOIN (SELECT DISTINCT year, agency_num FROM main.tax_code) t
+    ON a.year = t.year
+    AND a.agency_num = t.agency_num
+  LEFT JOIN main.agency_info i
+    ON a.agency_num = i.agency_num
+  WHERE t.agency_num IS NULL
+    AND a.year IN ({prev_year}, {new_year})
+  ORDER BY a.year, a.agency_num
+") %>%
+  show(
+    highlight = list(total_final_levy = \(df) df$total_final_levy > 0),
+    no_rows_msg = "✅ All agencies are in a tax code"
+  )
+```
+
+## pin
+
+### PIN churn YoY
+
+```{r pin_churn}
+bind_cols(
+  q("
+    SELECT
+      SUM(p.pin IS NULL) AS n_added,
+      SUM(p.pin IS NOT NULL) AS n_both,
+      SUM(n.class != p.class) AS n_class_changed,
+      SUM(n.tax_code_num != p.tax_code_num) AS n_tax_code_changed
+    FROM main.pin n
+    LEFT JOIN main.pin p ON p.year = {prev_year} AND n.pin = p.pin
+    WHERE n.year = {new_year}
+  "),
+  q("
+    SELECT SUM(n.pin IS NULL) AS n_dropped
+    FROM main.pin p
+    LEFT JOIN main.pin n ON n.year = {new_year} AND n.pin = p.pin
+    WHERE p.year = {prev_year}
+  ")
+) %>%
+  show()
+```
+
+### Counts/AV/bill totals by major class
+
+```{r pin_by_class}
+pin_by_class <- q("
+  SELECT year, SUBSTR(class, 1, 1) AS major_class,
+    COUNT(*) AS n,
+    SUM(av_clerk) AS av_clerk,
+    SUM(tax_bill_total) AS tax_bill_total,
+    SUM(tax_bill_total = 0) AS n_zero_bill
+  FROM main.pin
+  WHERE year IN ({prev_year}, {new_year})
+  GROUP BY 1, 2
+") %>%
+  pivot_wider(
+    names_from = year, values_from = c(n, av_clerk, tax_bill_total, n_zero_bill)
+  )
+show(pin_by_class)
+```
+
+### AV stage relationships (share of PINs)
+
+```{r pin_av_stages}
+q("
+  SELECT year,
+    AVG(av_mailed = 0) AS pct_av_mailed_zero,
+    AVG(av_certified = 0) AS pct_av_certified_zero,
+    AVG(av_board = 0) AS pct_av_board_zero,
+    AVG(av_clerk = 0) AS pct_av_clerk_zero,
+    AVG(av_clerk != av_board) AS pct_clerk_ne_board,
+    AVG(av_board != av_certified) AS pct_board_ne_certified,
+    AVG(av_certified != av_mailed) AS pct_certified_ne_mailed
+  FROM main.pin
+  WHERE year >= {new_year - 3}
+  GROUP BY year
+") %>%
+  show()
+```
+
+### Exemption counts (PINs with exe > 0) by year
+
+```{r pin_exemptions}
+exe_cols <- grep("^exe_", col_info("pin")$name, value = TRUE)
+q("
+  SELECT year, {paste(glue('SUM({exe_cols} > 0) AS {exe_cols}'),
+                      collapse = ', ')}
+  FROM main.pin
+  WHERE year >= {new_year - 3}
+  GROUP BY year
+") %>%
+  show()
+```
+
+### Tax codes not present in tax_code table
+
+```{r pin_missing_tax_codes}
+q("
+  SELECT p.year, p.tax_code_num, COUNT(*) AS n_pins,
+    SUM(p.tax_bill_total) AS tax_bill_total
+  FROM main.pin p
+  WHERE p.year IN ({prev_year}, {new_year})
+    AND NOT EXISTS (
+      SELECT 1 FROM main.tax_code t
+      WHERE t.year = p.year AND t.tax_code_num = p.tax_code_num
+    )
+  GROUP BY 1, 2
+  ORDER BY 1, 3 DESC
+") %>%
+  show() %>%
+  filter(year == new_year) %>%
+  flag_if_rows(glue("{new_year} PIN tax codes missing from tax_code"))
+```
+
+### Classes present in only one of the two years
+
+```{r pin_classes}
+q("
+  SELECT class,
+    SUM(year = {prev_year}) AS n_prev, SUM(year = {new_year}) AS n_new
+  FROM main.pin
+  WHERE year IN ({prev_year}, {new_year})
+  GROUP BY class
+  HAVING n_prev = 0 OR n_new = 0
+") %>%
+  show()
+```
+
+## TIF tables
+
+### tif: TIFs added/dropped/cancelled YoY
+
+```{r tif_churn}
+q("
+  SELECT
+    COALESCE(n.agency_num, p.agency_num) AS agency_num,
+    i.agency_name,
+    CASE WHEN p.agency_num IS NULL THEN 'added'
+         WHEN n.agency_num IS NULL THEN 'dropped' END AS status,
+    n.first_year, n.cancelled_this_year,
+    p.curr_year_revenue AS rev_prev, n.curr_year_revenue AS rev_new
+  FROM (SELECT * FROM main.tif WHERE year = {new_year}) n
+  FULL OUTER JOIN (SELECT * FROM main.tif WHERE year = {prev_year}) p
+    ON n.agency_num = p.agency_num
+  LEFT JOIN main.agency_info i
+    ON COALESCE(n.agency_num, p.agency_num) = i.agency_num
+  WHERE n.agency_num IS NULL OR p.agency_num IS NULL
+    OR n.cancelled_this_year = 1
+") %>%
+  show(n = 100)
+```
+
+### tif: prev_year_revenue (new year) vs. curr_year_revenue (prev year)
+
+```{r tif_revenue}
+q("
+  SELECT n.agency_num, p.curr_year_revenue, n.prev_year_revenue
+  FROM main.tif n
+  JOIN main.tif p
+    ON n.agency_num = p.agency_num
+    AND n.year = {new_year} AND p.year = {prev_year}
+  WHERE ABS(n.prev_year_revenue - p.curr_year_revenue) > 1
+") %>%
+  show()
+```
+
+### tif_crosswalk: TIFs in tif missing from tif_crosswalk (and v.v.)
+
+```{r tif_crosswalk}
+q("
+  SELECT 'tif not in crosswalk' AS issue, t.year, t.agency_num
+  FROM main.tif t
+  LEFT JOIN main.tif_crosswalk c
+    ON t.year = c.year AND t.agency_num = c.agency_num_final
+  WHERE c.agency_num_final IS NULL AND t.year IN ({prev_year}, {new_year})
+  UNION ALL
+  SELECT 'distribution not in crosswalk', d.year, d.agency_num
+  FROM (SELECT DISTINCT year, agency_num FROM main.tif_distribution) d
+  LEFT JOIN main.tif_crosswalk c
+    ON d.year = c.year AND d.agency_num = c.agency_num_dist
+  WHERE c.agency_num_dist IS NULL AND d.year IN ({prev_year}, {new_year})
+") %>%
+  show()
+```
+
+### tif_distribution: NULL tax_code_rate (newly nullable)
+
+```{r tif_dist_null_rate}
+q("
+  SELECT year, COUNT(*) AS n_rows, SUM(tax_code_rate IS NULL) AS n_null_rate,
+    SUM(tax_code_distribution_pct IS NULL) AS n_null_dist_pct
+  FROM main.tif_distribution
+  WHERE year >= {new_year - 3}
+  GROUP BY year
+") %>%
+  show()
+q("
+  SELECT d.*, p.n_pins
+  FROM main.tif_distribution d
+  LEFT JOIN (
+    SELECT year, tax_code_num, COUNT(*) AS n_pins FROM main.pin
+    WHERE year = {new_year} GROUP BY 1, 2
+  ) p ON d.year = p.year AND d.tax_code_num = p.tax_code_num
+  WHERE d.year = {new_year} AND d.tax_code_rate IS NULL
+") %>%
+  show() %>%
+  flag_if_rows(glue("{new_year} tif_distribution rows with NULL tax_code_rate"))
+```
+
+### tif_distribution: tax_code_rate vs. tax_code.tax_code_rate
+
+```{r tif_dist_rate}
+q("
+  SELECT d.year, d.agency_num, d.tax_code_num,
+    d.tax_code_rate AS dist_rate, t.tax_code_rate
+  FROM main.tif_distribution d
+  LEFT JOIN (SELECT DISTINCT year, tax_code_num, tax_code_rate
+             FROM main.tax_code) t
+    ON d.year = t.year AND d.tax_code_num = t.tax_code_num
+  WHERE d.year IN ({prev_year}, {new_year})
+    AND (t.tax_code_rate IS NULL OR d.tax_code_rate IS NULL
+      OR ABS(d.tax_code_rate - t.tax_code_rate) > 0.001)
+") %>%
+  show() %>%
+  count(year) %>%
+  show()
+```
+
+### tif_distribution: frozen EAV > total EAV, and pct out of range
+
+```{r tif_dist_ranges}
+q("
+  SELECT year,
+    SUM(tax_code_frozen_eav > tax_code_eav) AS n_frozen_gt_eav,
+    SUM(tax_code_distribution_pct > 100) AS n_dist_pct_gt_100,
+    SUM(tax_code_revenue = 0) AS n_zero_revenue
+  FROM main.tif_distribution
+  WHERE year >= {new_year - 3}
+  GROUP BY year
+") %>%
+  show()
+```
+
+### tif: total revenue vs. sum of tif_distribution revenue
+
+```{r tif_total_revenue}
+q("
+  SELECT t.year,
+    SUM(t.curr_year_revenue) AS tif_revenue,
+    SUM(d.dist_revenue) AS tif_distribution_revenue
+  FROM main.tif t
+  LEFT JOIN main.tif_crosswalk c
+    ON t.year = c.year AND t.agency_num = c.agency_num_final
+  LEFT JOIN (
+    SELECT year, agency_num, SUM(tax_code_revenue) AS dist_revenue
+    FROM main.tif_distribution GROUP BY 1, 2
+  ) d ON c.year = d.year AND c.agency_num_dist = d.agency_num
+  WHERE t.year >= {new_year - 3}
+  GROUP BY t.year
+") %>%
+  show()
+```
+
+### pin_tif_distribution: PIN-level sums vs. tif_distribution
+
+```{r pin_tif_dist}
+q("
+  SELECT year,
+    COUNT(*) AS n_rows,
+    COUNT(DISTINCT pin) AS n_pins,
+    COUNT(DISTINCT agency_num) AS n_tifs,
+    SUM(pin_revenue) AS pin_revenue,
+    SUM(is_transit_tif) AS n_transit_rows,
+    SUM(transit_tif_to_cps) AS transit_tif_to_cps
+  FROM main.pin_tif_distribution
+  WHERE year >= {new_year - 3}
+  GROUP BY year
+") %>%
+  show()
+q("
+  SELECT p.year, p.pin, p.tax_code_num AS pin_tax_code,
+    ptd.tax_code_num AS ptd_tax_code
+  FROM main.pin_tif_distribution ptd
+  LEFT JOIN main.pin p ON ptd.year = p.year AND ptd.pin = p.pin
+  WHERE ptd.year = {new_year}
+    AND (p.pin IS NULL OR p.tax_code_num != ptd.tax_code_num)
+") %>%
+  show() %>%
+  flag_if_rows(glue("{new_year} pin_tif_distribution PINs missing/mismatched"))
+```
+
+## Tax bill accuracy
+
+`tax_bill()` accuracy on `r format(n_accuracy_pins, big.mark = ",")` random
+PINs per year (calculated vs. actual `tax_bill_total`). Uses the package code
+from this branch, pointed at the new DB.
+
+```{r accuracy}
+set.seed(2025)
+accuracy <- map_dfr(c(prev_year, new_year), function(yr) {
+  pins <- q("
+    SELECT year, pin, class, tax_bill_total FROM main.pin
+    WHERE year = {yr} ORDER BY random() LIMIT {n_accuracy_pins}
+  ")
+  tax_bill(pins$year, pins$pin) %>%
+    group_by(year, pin) %>%
+    summarize(calced_bill = sum(final_tax)) %>%
+    right_join(pins, by = c("year", "pin")) %>%
+    mutate(bill_diff = tax_bill_total - calced_bill)
+})
+accuracy %>%
+  group_by(year) %>%
+  summarize(
+    n = n(),
+    n_no_calc = sum(is.na(calced_bill)),
+    pct_within_10 = mean(abs(bill_diff) < 10, na.rm = TRUE),
+    pct_within_1 = mean(abs(bill_diff) < 1, na.rm = TRUE),
+    median_abs_diff = median(abs(bill_diff), na.rm = TRUE),
+    total_actual = sum(tax_bill_total),
+    total_calced = sum(calced_bill, na.rm = TRUE)
+  ) %>%
+  show()
+accuracy_new <- accuracy %>% filter(year == new_year)
+if (mean(abs(accuracy_new$bill_diff) < 10, na.rm = TRUE) < 0.975) {
+  flag("Tax bill accuracy", glue("{new_year} < 97.5% of bills within $10"))
+}
+```
+
+### `r new_year` accuracy by major class
+
+```{r accuracy_by_class}
+accuracy_new %>%
+  group_by(major_class = substr(class, 1, 1)) %>%
+  summarize(
+    n = n(), pct_within_10 = mean(abs(bill_diff) < 10, na.rm = TRUE)
+  ) %>%
+  show()
+```
+
+### `r new_year` worst-calculated bills
+
+```{r accuracy_worst}
+accuracy_new %>%
+  ungroup() %>%
+  arrange(desc(abs(bill_diff))) %>%
+  show(n = 20)
+```
+
+### `r new_year` sample tax bills vs. tax_bill()
+
+```{r accuracy_sample_bills}
+sample_bills <- readr::read_csv(
+  "data-raw/sample_tax_bills/sample_tax_bills_summary.csv",
+  col_types = readr::cols(pin = "c", tax_code = "c", .default = "?")
+) %>%
+  filter(year == new_year)
+tax_bill(sample_bills$year, sample_bills$pin) %>%
+  group_by(year, pin) %>%
+  summarize(calced_bill = sum(final_tax)) %>%
+  right_join(
+    select(sample_bills, year, pin, class, actual_bill = tax_amt_post_exe),
+    by = c("year", "pin")
+  ) %>%
+  mutate(bill_diff = actual_bill - calced_bill) %>%
+  show()
+```
+
+# Pre-`r new_year` data: `r old_version` DB vs. `r new_version` DB
+
+Each table is joined between the old and new DB on its primary key to count:
+
+- Rows only in the old DB
+- Rows only in the new DB
+- Rows present in both but with a changed value, by column
+
+For tables with a year column, only years < `r new_year` are compared.
+Floating point columns are compared with a tolerance of `r float_tol`.
+
+```{r compare_helpers}
+pk_join <- function(pk) paste(glue("o.{pk} = n.{pk}"), collapse = " AND ")
+
+compare_table <- function(t) {
+  ci <- col_info(t)
+  pk <- pk_cols(t)
+  # Tables without a PK (none currently) are skipped
+  if (length(pk) == 0) {
+    return(NULL)
+  }
+  val_cols <- ci %>% filter(!pk)
+  diff_exprs <- if_else(
+    val_cols$is_float,
+    glue(
+      "(o.{val_cols$name} IS NULL) != (n.{val_cols$name} IS NULL) OR ",
+      "ABS(o.{val_cols$name} - n.{val_cols$name}) > {float_tol}"
+    ),
+    glue("o.{val_cols$name} IS NOT n.{val_cols$name}")
+  )
+  diff_sums <- glue("SUM(COALESCE({diff_exprs}, 0)) AS {val_cols$name}")
+  yr <- if (has_year(t)) "o.year" else "NULL"
+  yr_filter <- if (has_year(t)) glue("o.year < {new_year}") else "1 = 1"
+
+  # Changed values in rows that exist in both DBs. Tables are joined directly
+  # (rather than via subqueries) so that SQLite can use the PK indexes
+  changed <- q("
+    SELECT {yr} AS grp_year, COUNT(*) AS n_matched,
+      {paste(diff_sums, collapse = ', ')}
+    FROM old.{t} o
+    JOIN main.{t} n ON {pk_join(pk)}
+    WHERE {yr_filter}
+    GROUP BY 1
+  ") %>%
+    pivot_longer(
+      -c(grp_year, n_matched),
+      names_to = "column", values_to = "n_changed"
+    ) %>%
+    rename(year = grp_year)
+
+  # Rows in only one of the two DBs (anti-joins on the PK)
+  only <- map_dfr(
+    list(q("
+      SELECT 'only_old' AS side, {yr} AS year, COUNT(*) AS n
+      FROM old.{t} o
+      LEFT JOIN main.{t} n ON {pk_join(pk)}
+      WHERE n.{pk[1]} IS NULL AND {yr_filter}
+      GROUP BY 2
+    "), q("
+      SELECT 'only_new' AS side, {sub('o.', 'n.', yr, fixed = TRUE)} AS year,
+        COUNT(*) AS n
+      FROM main.{t} n
+      LEFT JOIN old.{t} o ON {pk_join(pk)}
+      WHERE o.{pk[1]} IS NULL AND {gsub('o.', 'n.', yr_filter, fixed = TRUE)}
+      GROUP BY 2
+    ")),
+    \(d) mutate(d, side = as.character(side), across(c(year, n), as.numeric))
+  )
+
+  list(table = t, pk = pk, changed = changed, only = only)
+}
+
+# Show example rows that differ for a given table and column
+diff_examples <- function(t, col, n = 10) {
+  ci <- col_info(t)
+  pk <- pk_cols(t)
+  yr_filter <- if (has_year(t)) glue("AND o.year < {new_year}") else ""
+  where <- if (ci$is_float[ci$name == col]) {
+    glue(
+      "((o.{col} IS NULL) != (n.{col} IS NULL) OR ",
+      "ABS(o.{col} - n.{col}) > {float_tol})"
+    )
+  } else {
+    glue("o.{col} IS NOT n.{col}")
+  }
+  sel <- c(glue("o.{pk}"), glue("o.{col} AS {col}_old, n.{col} AS {col}_new"))
+  q("
+    SELECT {paste(sel, collapse = ', ')}
+    FROM old.{t} o JOIN main.{t} n ON {pk_join(pk)}
+    WHERE {where} {yr_filter}
+    LIMIT {n}
+  ")
+}
+
+# Show example rows that are present in only one of the two DBs
+only_examples <- function(t, side, n = 10) {
+  pk <- pk_cols(t)
+  a <- if (side == "only_old") "old" else "main"
+  b <- if (side == "only_old") "main" else "old"
+  yr_filter <- if (has_year(t)) glue("AND o.year < {new_year}") else ""
+  q("
+    SELECT o.* FROM {a}.{t} o
+    LEFT JOIN {b}.{t} n ON {pk_join(pk)}
+    WHERE n.{pk[1]} IS NULL {yr_filter}
+    LIMIT {n}
+  ")
+}
+```
+
+## Table-by-table comparison
+
+```{r compare_tables}
+# Run the comparison on every table. The pin table is by far the largest and
+# takes the most time
+comparisons <- map(set_names(tables), compare_table)
+
+for (cmp in compact(comparisons)) {
+  cat(glue(
+    "\n\n### {cmp$table} (PK: {paste(cmp$pk, collapse = ', ')})\n\n"
+  ))
+  changed_cols <- cmp$changed %>% filter(n_changed > 0)
+  if (nrow(cmp$only) == 0 && nrow(changed_cols) == 0) {
+    cat("No differences\n")
+    next
+  }
+
+  if (nrow(cmp$only) > 0) {
+    cat("\nRows present in only one DB:\n")
+    show(pivot_wider(cmp$only, names_from = side, values_from = n))
+    for (s in unique(cmp$only$side)) {
+      cat("\nExamples of", s, "rows:\n")
+      show(only_examples(cmp$table, s))
+    }
+    flag(
+      glue("Pre-{new_year} rows added/removed"),
+      glue(
+        "{cmp$table}: ",
+        "{sum(cmp$only$n[cmp$only$side == 'only_old'])} only in old, ",
+        "{sum(cmp$only$n[cmp$only$side == 'only_new'])} only in new"
+      )
+    )
+  }
+
+  if (nrow(changed_cols) > 0) {
+    cat("\nChanged values by column (and year):\n")
+    show(changed_cols, n = 100)
+    for (col in unique(changed_cols$column)) {
+      cat("\nExamples of changed", col, "values:\n")
+      show(diff_examples(cmp$table, col))
+    }
+    changed_cols %>%
+      group_by(column) %>%
+      summarize(n = sum(n_changed)) %>%
+      pwalk(\(column, n) flag(
+        glue("Pre-{new_year} values changed"),
+        glue("{cmp$table}.{column}: {n} row(s)")
+      ))
+  }
+}
+```
+
+## Targeted follow-ups on expected changes
+
+### agency_info: major/minor type changes, by old -> new type
+
+The `agency_info` `major_type` logic for health districts was changed in the
+2025.0.0 release (HEALTH + `agency_num` starting with '14' -> MISCELLANEOUS).
+
+```{r agency_info_types}
+q("
+  SELECT o.minor_type, o.major_type AS major_old, n.major_type AS major_new,
+    COUNT(*) AS n, GROUP_CONCAT(o.agency_num, ', ') AS agency_nums
+  FROM old.agency_info o
+  JOIN main.agency_info n ON o.agency_num = n.agency_num
+  WHERE o.major_type != n.major_type OR o.minor_type != n.minor_type
+  GROUP BY 1, 2, 3
+") %>%
+  show()
+```
+
+### pin: aggregate totals by year (old vs. new DB)
+
+The `pin.R` script was changed in the 2025.0.0 release to only process the new
+year of data. Confirm that prior years of PIN data were carried over
+unchanged.
+
+```{r pin_totals}
+pin_cols <- col_info("pin") %>% filter(is_numeric, name != "year")
+pin_sums <- glue("SUM({pin_cols$name}) AS {pin_cols$name}")
+full_join(
+  q("SELECT year, COUNT(*) AS n, {paste(pin_sums, collapse = ', ')}
+     FROM old.pin GROUP BY year") %>%
+    pivot_longer(-year, values_to = "old"),
+  q("SELECT year, COUNT(*) AS n, {paste(pin_sums, collapse = ', ')}
+     FROM main.pin WHERE year < {new_year} GROUP BY year") %>%
+    pivot_longer(-year, values_to = "new"),
+  by = c("year", "name")
+) %>%
+  filter(abs(old - new) > 0.01 | is.na(old) | is.na(new)) %>%
+  show()
+```
+
+### pin_geometry_raw: old rows with no (pin10, start_year) match in new
+
+`pin_geometry_raw` is keyed on (`pin10`, `start_year`, `end_year`), so
+extending `end_year` for the new year is expected. However, if the geometry
+history is regenerated, start years can shift and PIN-years can lose coverage.
+
+```{r geometry_missing}
+# Temp tables don't persist across renders, so chunks that use this table
+# create it if it doesn't exist in case the chunk that first creates it is
+# cached
+geo_missing_sql <- "
+  CREATE TEMP TABLE IF NOT EXISTS geo_missing AS
+  SELECT o.pin10, o.start_year, o.end_year
+  FROM old.pin_geometry_raw o
+  LEFT JOIN main.pin_geometry_raw n
+    ON o.pin10 = n.pin10 AND o.start_year = n.start_year
+  WHERE n.pin10 IS NULL
+"
+invisible(dbExecute(conn, geo_missing_sql))
+q("
+  SELECT end_year AS old_end_year, COUNT(*) AS n,
+    SUM(EXISTS (
+      SELECT 1 FROM main.pin_geometry_raw g WHERE g.pin10 = m.pin10
+    )) AS n_pin10_still_in_new
+  FROM temp.geo_missing m
+  GROUP BY 1 ORDER BY 2 DESC
+") %>%
+  show()
+```
+
+### pin_geometry_raw: pre-`r new_year` PIN-years that lost geometry coverage
+
+```{r geometry_lost}
+invisible(dbExecute(conn, geo_missing_sql))
+invisible(dbExecute(conn, "
+  CREATE TEMP TABLE IF NOT EXISTS geo_pin_years AS
+  SELECT DISTINCT SUBSTR(pin, 1, 10) AS pin10, year
+  FROM main.pin
+  WHERE year < {new_year}
+    AND SUBSTR(pin, 1, 10) IN (SELECT pin10 FROM temp.geo_missing)
+" %>% glue()))
+geo_lost <- q("
+  SELECT p.pin10, p.year
+  FROM temp.geo_pin_years p
+  WHERE EXISTS (
+    SELECT 1 FROM old.pin_geometry_raw g
+    WHERE g.pin10 = p.pin10 AND p.year BETWEEN g.start_year AND g.end_year
+  ) AND NOT EXISTS (
+    SELECT 1 FROM main.pin_geometry_raw g
+    WHERE g.pin10 = p.pin10 AND p.year BETWEEN g.start_year AND g.end_year
+  )
+")
+geo_lost %>%
+  count(year, name = "n_pin10_years_lost") %>%
+  show()
+show(head(geo_lost, 10))
+flag_if_rows(geo_lost, "pre-new-year PIN-years lost geometry coverage")
+```
+
+# Summary of flags
+
+```{r summary}
+#| cache: false
+# Combine the per-chunk flags in document order
+qc_flags <- paste0("qc_flags_", knitr::all_labels()) %>%
+  keep(\(v) exists(v, envir = knitr::knit_global(), inherits = FALSE)) %>%
+  map(\(v) get(v, envir = knitr::knit_global())) %>%
+  bind_rows(tibble(check = character(), detail = character()), .)
+qc_flags %>%
+  count(check, name = "n_flags") %>%
+  show(n = Inf)
+```
+
+## All flags
+
+```{r summary_all}
+#| cache: false
+show(qc_flags, n = Inf)
+
+dbDisconnect(ptaxsim_db_conn)
+dbDisconnect(conn)
+```
