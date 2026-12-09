@@ -11,6 +11,11 @@ format:
     code-summary: "Show code"
     embed-resources: true
     page-layout: full
+    grid:
+      # Make the body slightly wider, so we don't have to scroll tables
+      # horizontally on desktop
+      body-width: 1200px
+      margin-width: 250px
 execute:
   message: false
   # Results are cached in data-raw/qc_db_cache/. See the setup chunk for the
@@ -162,6 +167,10 @@ is_pct_col <- function(name) {
 show <- function(
   x, n = 50, highlight = list(), wide = TRUE, no_rows_msg = "*No rows*"
 ) {
+  stopifnot(
+    "highlight names must be columns of x" =
+      all(names(highlight) %in% names(x))
+  )
   total <- nrow(x)
   if (total == 0) {
     cat("\n", no_rows_msg, "\n\n", sep = "")
@@ -964,7 +973,7 @@ q("
     highlight = list(
       min_rate = \(df) df$min_rate != df$max_rate,
       max_rate = \(df) df$min_rate != df$max_rate | abs(df$max_rate - df$total_final_rate) > 0.001,
-      total_final_rate = \(df) is.na(df$total_final_rate) | abs(df$max_rate - df$total_final_rate) > 0.001,
+      total_final_rate = \(df) is.na(df$total_final_rate) | abs(df$max_rate - df$total_final_rate) > 0.001
     ),
     no_rows_msg = "✅ All agency rates match"
   )
@@ -997,37 +1006,34 @@ q("
   )
 ```
 
-## pin
+## `pin`
 
 ### PIN churn YoY
 
 ```{r pin_churn}
-bind_cols(
-  q("
-    SELECT
-      SUM(p.pin IS NULL) AS n_added,
-      SUM(p.pin IS NOT NULL) AS n_both,
-      SUM(n.class != p.class) AS n_class_changed,
-      SUM(n.tax_code_num != p.tax_code_num) AS n_tax_code_changed
-    FROM main.pin n
-    LEFT JOIN main.pin p ON p.year = {prev_year} AND n.pin = p.pin
-    WHERE n.year = {new_year}
-  "),
-  q("
-    SELECT SUM(n.pin IS NULL) AS n_dropped
-    FROM main.pin p
-    LEFT JOIN main.pin n ON n.year = {new_year} AND n.pin = p.pin
-    WHERE p.year = {prev_year}
-  ")
-) %>%
+pin_counts <- q("
+  SELECT
+    SUM(p.pin IS NULL) AS n_added,
+    SUM(n.pin IS NULL) as n_dropped,
+    SUM(p.pin IS NOT NULL) AS n_retained,
+    SUM(n.class != p.class) AS n_class_changed,
+    SUM(n.tax_code_num != p.tax_code_num) AS n_tax_code_changed
+  FROM main.pin n
+  FULL OUTER JOIN main.pin p
+    ON p.year = {prev_year}
+    AND n.pin = p.pin
+  WHERE n.year = {new_year}
+") %>%
   show()
 ```
 
-### Counts/AV/bill totals by major class
+### Counts, AV, and bill totals by major class
 
 ```{r pin_by_class}
-pin_by_class <- q("
-  SELECT year, SUBSTR(class, 1, 1) AS major_class,
+q("
+  SELECT
+    year,
+    SUBSTR(class, 1, 1) AS major_class,
     COUNT(*) AS n,
     SUM(av_clerk) AS av_clerk,
     SUM(tax_bill_total) AS tax_bill_total,
@@ -1038,22 +1044,26 @@ pin_by_class <- q("
 ") %>%
   pivot_wider(
     names_from = year, values_from = c(n, av_clerk, tax_bill_total, n_zero_bill)
-  )
-show(pin_by_class)
+  ) %>%
+  show()
 ```
 
-### AV stage relationships (share of PINs)
+### AV stage relationships by year
+
+Percent of zero-value PINs at each stage, as well as percent of PINs whose
+values change between stages.
 
 ```{r pin_av_stages}
 q("
-  SELECT year,
+  SELECT
+    year,
     AVG(av_mailed = 0) AS pct_av_mailed_zero,
     AVG(av_certified = 0) AS pct_av_certified_zero,
     AVG(av_board = 0) AS pct_av_board_zero,
     AVG(av_clerk = 0) AS pct_av_clerk_zero,
-    AVG(av_clerk != av_board) AS pct_clerk_ne_board,
+    AVG(av_certified != av_mailed) AS pct_certified_ne_mailed,
     AVG(av_board != av_certified) AS pct_board_ne_certified,
-    AVG(av_certified != av_mailed) AS pct_certified_ne_mailed
+    AVG(av_clerk != av_board) AS pct_clerk_ne_board
   FROM main.pin
   WHERE year >= {new_year - 3}
   GROUP BY year
@@ -1061,13 +1071,14 @@ q("
   show()
 ```
 
-### Exemption counts (PINs with exe > 0) by year
+### Exemption counts by year
 
 ```{r pin_exemptions}
 exe_cols <- grep("^exe_", col_info("pin")$name, value = TRUE)
 q("
-  SELECT year, {paste(glue('SUM({exe_cols} > 0) AS {exe_cols}'),
-                      collapse = ', ')}
+  SELECT
+    year,
+    {paste(glue('SUM({exe_cols} > 0) AS {exe_cols}'), collapse = ', ')}
   FROM main.pin
   WHERE year >= {new_year - 3}
   GROUP BY year
@@ -1075,98 +1086,211 @@ q("
   show()
 ```
 
-### Tax codes not present in tax_code table
+### Tax codes not present in `tax_code` table
 
 ```{r pin_missing_tax_codes}
 q("
-  SELECT p.year, p.tax_code_num, COUNT(*) AS n_pins,
+  SELECT
+    p.year,
+    p.tax_code_num,
+    COUNT(*) AS n_pins,
     SUM(p.tax_bill_total) AS tax_bill_total
   FROM main.pin p
   WHERE p.year IN ({prev_year}, {new_year})
     AND NOT EXISTS (
-      SELECT 1 FROM main.tax_code t
-      WHERE t.year = p.year AND t.tax_code_num = p.tax_code_num
+      SELECT 1
+      FROM main.tax_code t
+      WHERE t.year = p.year
+        AND t.tax_code_num = p.tax_code_num
     )
   GROUP BY 1, 2
   ORDER BY 1, 3 DESC
 ") %>%
-  show() %>%
-  filter(year == new_year) %>%
-  flag_if_rows(glue("{new_year} PIN tax codes missing from tax_code"))
+  show(no_rows_msg = "✅ All `pin` tax codes present in `tax_code`")
 ```
 
-### Classes present in only one of the two years
+### Classes recently added or missing
+
+These classes were only present last year or this year, but are not present
+in both years.
 
 ```{r pin_classes}
 q("
-  SELECT class,
-    SUM(year = {prev_year}) AS n_prev, SUM(year = {new_year}) AS n_new
+  SELECT
+    class,
+    SUM(year = {prev_year}) AS n_prev,
+    SUM(year = {new_year}) AS n_new
   FROM main.pin
   WHERE year IN ({prev_year}, {new_year})
   GROUP BY class
   HAVING n_prev = 0 OR n_new = 0
 ") %>%
-  show()
+  show(no_rows_msg = "✅ No classes recently added or missing")
 ```
 
 ## TIF tables
 
-### tif: TIFs added/dropped/cancelled YoY
+QC checks for all TIF tables.
+
+### `tif`: TIFs added, dropped, or cancelled
+
+Each of these edge cases will result in a highlighted cell in the table below:
+
+1. Added, but `first_year` is not the current year
+2. Dropped, but prior-year revenue (`rev_prev`) was non-zero
+3. Cancelled, but current-year revenue (`rev_new`) is non-zero
 
 ```{r tif_churn}
+tif_status <- list(
+  added = "➕ added",
+  dropped = "❌ dropped",
+  cancelled = "➖ cancelled"
+)
 q("
   SELECT
+    CASE
+      WHEN p.agency_num IS NULL THEN '{tif_status$added}'
+      WHEN n.agency_num IS NULL THEN '{tif_status$dropped}'
+      ELSE '{tif_status$cancelled}'
+    END AS status,
     COALESCE(n.agency_num, p.agency_num) AS agency_num,
     i.agency_name,
-    CASE WHEN p.agency_num IS NULL THEN 'added'
-         WHEN n.agency_num IS NULL THEN 'dropped' END AS status,
-    n.first_year, n.cancelled_this_year,
-    p.curr_year_revenue AS rev_prev, n.curr_year_revenue AS rev_new
+    n.first_year,
+    CASE
+      WHEN n.cancelled_this_year IS NULL THEN NULL
+      WHEN n.cancelled_this_year = 1 THEN 'Yes'
+      ELSE 'No'
+    END AS cancelled_this_year,
+    p.curr_year_revenue AS rev_prev,
+    n.curr_year_revenue AS rev_new
   FROM (SELECT * FROM main.tif WHERE year = {new_year}) n
   FULL OUTER JOIN (SELECT * FROM main.tif WHERE year = {prev_year}) p
     ON n.agency_num = p.agency_num
   LEFT JOIN main.agency_info i
     ON COALESCE(n.agency_num, p.agency_num) = i.agency_num
-  WHERE n.agency_num IS NULL OR p.agency_num IS NULL
+  WHERE n.agency_num IS NULL
+    OR p.agency_num IS NULL
     OR n.cancelled_this_year = 1
+  ORDER By status
 ") %>%
-  show(n = 100)
+  show(
+    highlight = list(
+      # dropped, but rev_prev was non-zero
+      rev_prev = \(df) df$status == tif_status$dropped & df$rev_prev > 0,
+      # added, but start year is not the current year
+      first_year = \(df) df$status == tif_status$added & df$first_year != new_year,
+      # cancelled, but rev_new is non-zero
+      rev_new = \(df) df$status == tif_status$cancelled & df$rev_new > 0
+    )
+  )
 ```
 
-### tif: prev_year_revenue (new year) vs. curr_year_revenue (prev year)
+### `tif`: `prev_year_revenue` in new year vs. `curr_year_revenue` in prior year
 
 ```{r tif_revenue}
 q("
-  SELECT n.agency_num, p.curr_year_revenue, n.prev_year_revenue
+  SELECT
+    n.agency_num,
+    p.curr_year_revenue,
+    n.prev_year_revenue
   FROM main.tif n
   JOIN main.tif p
     ON n.agency_num = p.agency_num
     AND n.year = {new_year} AND p.year = {prev_year}
   WHERE ABS(n.prev_year_revenue - p.curr_year_revenue) > 1
 ") %>%
-  show()
+  show(no_rows_msg = "✅ All revenue totals match")
 ```
 
-### tif_crosswalk: TIFs in tif missing from tif_crosswalk (and v.v.)
+### `tif_crosswalk`: Rows not in `tif`, and vice versa
 
-```{r tif_crosswalk}
+Current and prior year mismatches shown, but only current year mismatches are
+highlighted.
+
+```{r tif_crosswalk_vs_tif}
 q("
-  SELECT 'tif not in crosswalk' AS issue, t.year, t.agency_num
+  SELECT
+    CASE
+      WHEN t.agency_num IS NULL THEN 'TIF in crosswalk but not tif'
+      WHEN c.agency_num_final IS NULL THEN 'TIF in tif but not crosswalk'
+    END AS issue,
+    COALESCE(t.year, c.year) AS year,
+    t.agency_num AS tif_agency_num,
+    c.agency_num_final AS xwalk_agency_num
   FROM main.tif t
-  LEFT JOIN main.tif_crosswalk c
-    ON t.year = c.year AND t.agency_num = c.agency_num_final
-  WHERE c.agency_num_final IS NULL AND t.year IN ({prev_year}, {new_year})
-  UNION ALL
-  SELECT 'distribution not in crosswalk', d.year, d.agency_num
-  FROM (SELECT DISTINCT year, agency_num FROM main.tif_distribution) d
-  LEFT JOIN main.tif_crosswalk c
-    ON d.year = c.year AND d.agency_num = c.agency_num_dist
-  WHERE c.agency_num_dist IS NULL AND d.year IN ({prev_year}, {new_year})
+  FULL OUTER JOIN main.tif_crosswalk c
+    ON t.year = c.year
+    AND t.agency_num = c.agency_num_final
+  WHERE COALESCE(t.year, c.year) IN ({prev_year}, {new_year})
+    AND (t.agency_num IS NULL OR c.agency_num_final IS NULL)
 ") %>%
-  show()
+  arrange(desc(year)) %>%
+  show(
+    highlight = list(issue = \(df) df$year == new_year & !is.na(df$issue)),
+    no_rows_msg = "✅ All TIFs match between `tif` and `tif_crosswalk`"
+  )
 ```
 
-### tif_distribution: NULL tax_code_rate (newly nullable)
+### `tif_distribution`: Rows not in `tif`, and vice versa
+
+Current and prior year mismatches shown, but only current year mismatches are
+highlighted.
+
+```{r tif_distribution_vs_tif}
+q("
+  SELECT
+    CASE
+      WHEN t.agency_num IS NULL THEN 'TIF in distribution but not tif'
+      WHEN d.agency_num IS NULL THEN 'TIF in tif but not distribution'
+    END AS issue,
+    COALESCE(t.year, d.year) AS year,
+    t.agency_num AS tif_agency_num,
+    d.agency_num AS dist_agency_num
+  FROM main.tif t
+  FULL OUTER JOIN main.tif_distribution d
+    ON t.year = d.year
+    AND t.agency_num = d.agency_num
+  WHERE COALESCE(t.year, d.year) in ({prev_year}, {new_year})
+    AND (t.agency_num IS NULL OR d.agency_num IS NULL)
+") %>%
+  arrange(desc(year)) %>%
+  show(
+    highlight = list(issue = \(df) df$year == new_year & !is.na(df$issue)),
+    no_rows_msg = "✅ All TIFs match between `tif` and `tif_distribution"
+  )
+```
+
+### `tif_distribution`: Rows not in `tif_crosswalk`, and vice versa
+
+Current and prior year mismatches shown, but only current year mismatches are
+highlighted.
+
+```{r tif_distribution_vs_tif_crosswalk}
+q("
+  SELECT
+    CASE
+      WHEN d.agency_num IS NULL THEN 'TIF in crosswalk but not distribution'
+      WHEN c.agency_num_dist IS NULL
+        THEN 'TIF in distribution not but not crosswalk'
+    END AS issue,
+    COALESCE(d.year, c.year) AS year,
+    d.agency_num AS dist_agency_num,
+    c.agency_num_dist AS xwalk_agency_num
+  FROM (SELECT DISTINCT year, agency_num FROM main.tif_distribution) d
+  FULL OUTER JOIN main.tif_crosswalk c
+    ON d.year = c.year
+    AND d.agency_num = c.agency_num_dist
+  WHERE COALESCE(d.year, c.year) IN ({prev_year}, {new_year})
+    AND (d.agency_num IS NULL OR c.agency_num_dist IS NULL)
+") %>%
+  arrange(desc(year)) %>%
+  show(
+    highlight = list(issue = \(df) df$year == new_year & !is.na(df$issue)),
+    no_rows_msg = "✅ All TIFs match between `tif_distribution` and `tif_crosswalk`"
+  )
+```
+
+### `tif_distribution`: Null `tax_code_rate` (newly nullable)
 
 ```{r tif_dist_null_rate}
 q("
