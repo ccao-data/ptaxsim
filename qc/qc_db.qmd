@@ -301,7 +301,7 @@ show(schema_diff)
 ## Table DDL differences
 
 If any tables have different DDL, make sure that we intended to change those
-table definitions.
+table definitions by checking the git diff for the new release branch.
 
 ```{r ddl_differences}
 ddl_diff <- full_join(
@@ -356,6 +356,8 @@ row_counts %>%
 ```
 
 ## Row counts by year (new DB)
+
+Suspicious row counts are highlighted in red.
 
 ```{r row_counts_wide}
 row_counts %>%
@@ -418,6 +420,9 @@ row_counts %>%
 
 # `r new_year` vs. `r prev_year` (new DB)
 
+Checks that compare the current year of data to the prior year in the **new
+database version only**.
+
 ## Column-level summary stats
 
 For each table with a year column, compute summary stats for every numeric
@@ -436,18 +441,20 @@ yoy_stats <- map_dfr(keep(tables, has_year), function(t) {
     glue("MAX({num_cols}) AS max__{num_cols}"),
     glue("SUM({num_cols} = 0) AS zeros__{num_cols}")
   )
+  # cpi's year column is the CPI year, so its latest data is for prev_year
+  cur_year <- if (t == "cpi") prev_year else new_year
   q("
     SELECT year, {paste(exprs, collapse = ', ')}
     FROM main.{t}
-    WHERE year IN ({prev_year}, {new_year})
+    WHERE year IN ({cur_year - 1}, {cur_year})
     GROUP BY year
   ") %>%
     mutate(across(everything(), as.numeric)) %>%
     pivot_longer(-year, names_to = c("stat", "column"), names_sep = "__") %>%
     pivot_wider(names_from = year, names_prefix = "y") %>%
+    rename(prev = !!glue("y{cur_year - 1}"), new = !!glue("y{cur_year}")) %>%
     mutate(table = t, .before = 1)
 }) %>%
-  rename(prev = !!glue("y{prev_year}"), new = !!glue("y{new_year}")) %>%
   mutate(
     abs_change = new - prev,
     pct_change = if_else(prev == 0, NA_real_, (new - prev) / abs(prev))
@@ -456,9 +463,8 @@ yoy_stats <- map_dfr(keep(tables, has_year), function(t) {
 
 ### Summary stats for all numeric cols
 
-This table shows all numeric columns for the sake of completeness. To see only
-the columns that changed by more than `r pct_change_threshold * 100`%, skip to
-the next section.
+This table shows all numeric columns for the sake of completeness. Columns that
+changed by more than `r pct_change_threshold * 100`% are highlighted in red.
 
 ```{r yoy_stats_all}
 yoy_stats %>%
@@ -474,7 +480,9 @@ yoy_stats %>%
 
 ### Summary stats that changed >`r pct_change_threshold * 100`% YoY
 
-This table is sorted from largest to smallest percent change.
+A filtered version of the previous table containing only columns that changed
+by more than `r pct_change_threshold * 100`%. This table is sorted from largest
+to smallest percent change.
 
 ```{r yoy_stats_flags}
 yoy_stats %>%
@@ -495,8 +503,8 @@ yoy_stats %>%
 
 ### Null counts that changed YoY
 
-Columns that previously had no nulls are highlighted, since these are more
-likely to indicate errors requiring investigation.
+Columns that previously had no nulls are highlighted in red, since these are
+more likely to indicate errors requiring investigation.
 
 ```{r yoy_nulls}
 yoy_stats %>%
@@ -514,17 +522,27 @@ yoy_stats %>%
 
 ### Zero-value counts that changed by >25% YoY
 
+Counts of values in each numeric column that are 0, filtered for only those
+columns whose counts changed by a large amount since the previous year of
+data.
+
 ```{r yoy_zeros}
 yoy_stats %>%
   filter(stat == "zeros", abs(pct_change) > 0.25 | (prev == 0 & new > 0)) %>%
   select(table, column, prev, new, pct_change) %>%
   show(
     n = Inf,
+    highlight = list(pct_change = \(df) rep(TRUE, nrow(df))),
     no_rows_msg = "✅ No zero-value counts changed by >25%"
   )
 ```
 
 ### Min and max values
+
+Cells are highlighted red if the minimum or maximum value has changed since the
+prior year of data. Unlike other tables, this doesn't necessarily indicate an
+error, since we expect minimums and maximums to sometimes change if a new year
+of data exceeds the range of a prior year.
 
 ```{r yoy_min_max}
 yoy_stats %>%
@@ -543,9 +561,11 @@ yoy_stats %>%
   )
 ```
 
-## Malformed key values
+## Incorrect identifier lengths
 
-These important values are the wrong length.
+These identifiers should all have a consistent length. If some identifiers are
+the wrong length, the counts of rows with that value will be highlighted in a
+table below.
 
 ```{r key_formats}
 key_formats <- tribble(
@@ -574,7 +594,7 @@ key_formats <- tribble(
 stopifnot(
   "Every key column must declare a length" = !anyNA(key_formats$n_digits)
 )
-malformed_keys <- pmap_dfr(key_formats, \(table, column, n_digits) {
+pmap_dfr(key_formats, \(table, column, n_digits) {
   q("
     SELECT '{table}' AS tbl, '{column}' AS col, year, {column} AS value,
       COUNT(*) AS n
@@ -586,9 +606,11 @@ malformed_keys <- pmap_dfr(key_formats, \(table, column, n_digits) {
       across(c(tbl, col, value), as.character),
       across(c(year, n), as.numeric)
     )
-})
-
-show(malformed_keys, no_rows_msg = "✅ No malformed keys")
+}) %>%
+  show(
+    highlight = list(n = \(df) rep(TRUE, nrow(df))),
+    no_rows_msg = "✅ No identifiers with incorrect lengths"
+  )
 ```
 
 ## Small lookup tables
@@ -624,7 +646,7 @@ agency_churn <- q("
     i.minor_type,
     CASE
       WHEN p.agency_num IS NULL THEN '➕ added'
-      ELSE '❌ dropped'
+      ELSE '⛔ dropped'
     END AS status,
     COALESCE(n.total_final_levy, p.total_final_levy) AS total_final_levy
   FROM (SELECT * FROM main.agency WHERE year = {new_year}) n
@@ -1007,6 +1029,8 @@ q("
 
 ## `pin`
 
+QC checks for the `pin` table.
+
 ### PIN churn YoY
 
 ```{r pin_churn}
@@ -1142,8 +1166,8 @@ Each of these edge cases will result in a highlighted cell in the table below:
 ```{r tif_churn}
 tif_status <- list(
   added = "➕ added",
-  dropped = "❌ dropped",
-  cancelled = "➖ cancelled"
+  dropped = "⛔ dropped",
+  cancelled = "🚫 cancelled"
 )
 q("
   SELECT
