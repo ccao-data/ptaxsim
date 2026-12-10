@@ -18,7 +18,7 @@ format:
       margin-width: 250px
 execute:
   message: false
-  # Results are cached in data-raw/qc_db_cache/. See the setup chunk for the
+  # Results are cached in `qc/qc_db_cache/`. See the setup chunk for the
   # conditions that invalidate the cache
   cache: true
 knitr:
@@ -42,37 +42,7 @@ params:
   n_accuracy_pins: 100000
 ---
 
-<!--
-Before you render this document, download and decompress both new and old
-database versions (corresponding to the `old_version` and `new_version` params,
-respectively) into the root of the repository, e.g.:
-
-```bash
-base=https://ccao-data-public-us-east-1.s3.amazonaws.com/ptaxsim
-for v in 2024.0.0 2025.0.0; do
-  curl -O $base/ptaxsim-$v.db.bz2
-  bzip2 -d ptaxsim-$v.db.bz2
-done
-```
-
-Then render this document from the root of the repository, optionally passing
-the database versions as parameters:
-
-```bash
-quarto render data-raw/qc_db.qmd \
-  -P old_version:2024.0.0 \
-  -P new_version:2025.0.0
-```
-
-Rendering takes ~3-5 minutes, mostly due to the PIN-level comparisons. Use
-`quarto preview` instead of `quarto render` if you want to make edits and see
-the doc change in real time.
-
-Chunk results are cached in data-raw/qc_db_cache/, so subsequent renders only
-re-run chunks whose code changed. The cache is automatically invalidated when
-the parameters, the DB files, the setup chunk, or the package code in R/
-change. To force a full re-run, pass `--cache-refresh` to `quarto render`.
--->
+<!-- See `qc/README.md` for instructions on how to render this document. -->
 
 <!--
 Custom styles to aid with table display. We could probably get these features
