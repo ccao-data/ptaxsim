@@ -389,10 +389,12 @@ row_counts %>%
   show(no_rows_msg = "✅ Prior year row counts match")
 ```
 
-## Tables with no `r new_year` data
+## Tables with no data for the latest year
 
-`cpi` is excluded since its year column is the CPI year, not the levy year. It
-is checked separately below.
+### Non-`cpi` tables
+
+We check `cpi` separately, because its year column refers to the CPI year, not
+the levy year.
 
 ```{r missing_new_year}
 row_counts %>%
@@ -400,7 +402,18 @@ row_counts %>%
   group_by(table) %>%
   filter(!any(year == new_year)) %>%
   distinct(table) %>%
-  show(no_rows_msg = "✅ All tables contain data")
+  show(no_rows_msg = glue("✅ All non-`cpi` tables contain data for {new_year}"))
+```
+
+### `cpi`
+
+```{r missing_new_year_cpi}
+row_counts %>%
+  filter(table == "cpi") %>%
+  group_by(table) %>%
+  filter(!any(year == prev_year)) %>%
+  distinct(table) %>%
+  show(no_rows_msg = glue("✅ `cpi` contains data for {prev_year}"))
 ```
 
 # `r new_year` vs. `r prev_year` (new DB)
