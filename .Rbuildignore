@@ -34,6 +34,7 @@
 ^man-roxygen$
 ^pkgdown$
 ^public$
+^qc$
 ^renv$
 ^renv\.lock$
 ^vignettes$

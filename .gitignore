@@ -15,3 +15,6 @@ renv/
 renv.lock
 inst/
 rosm.cache/
+qc/qc_db.html
+qc/qc_db_cache/
+qc/qc_db_files/
