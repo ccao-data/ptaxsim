@@ -1290,87 +1290,156 @@ q("
   )
 ```
 
-### `tif_distribution`: Null `tax_code_rate` (newly nullable)
+### `tif_distribution`: Null `tax_code_rate`
 
-```{r tif_dist_null_rate}
-q("
-  SELECT year, COUNT(*) AS n_rows, SUM(tax_code_rate IS NULL) AS n_null_rate,
-    SUM(tax_code_distribution_pct IS NULL) AS n_null_dist_pct
+Some TIF distributions had null rates in 2026. This shouldn't happen, but if it
+does, the following tables will show null rates in the new DB.
+
+```{r tif_dist_null_rate_counts}
+tif_dist_null_rate_counts <- q("
+  SELECT
+    year,
+    COUNT(*) AS n_rows,
+    SUM(tax_code_rate IS NULL) AS n_null_rate
   FROM main.tif_distribution
   WHERE year >= {new_year - 3}
   GROUP BY year
-") %>%
-  show()
-q("
-  SELECT d.*, p.n_pins
-  FROM main.tif_distribution d
-  LEFT JOIN (
-    SELECT year, tax_code_num, COUNT(*) AS n_pins FROM main.pin
-    WHERE year = {new_year} GROUP BY 1, 2
-  ) p ON d.year = p.year AND d.tax_code_num = p.tax_code_num
-  WHERE d.year = {new_year} AND d.tax_code_rate IS NULL
-") %>%
-  show() %>%
-  flag_if_rows(glue("{new_year} tif_distribution rows with NULL tax_code_rate"))
+")
+show(
+  tif_dist_null_rate_counts,
+  highlight = list(n_null_rate = \(df) df$n_null_rate > 0),
+  no_rows_msg = "✅ No distributions with null rates"
+)
 ```
 
-### tif_distribution: tax_code_rate vs. tax_code.tax_code_rate
+```{r tif_dist_null_rate_details}
+if (nrow(tif_dist_null_rate_counts) > 0) {
+  q("
+    SELECT
+      d.*,
+      p.n_pins
+    FROM main.tif_distribution d
+    LEFT JOIN (
+      SELECT
+        year,
+        tax_code_num,
+        COUNT(*) AS n_pins
+      FROM main.pin
+      WHERE year = {new_year}
+      GROUP BY 1, 2
+    ) p
+      ON d.year = p.year
+      AND d.tax_code_num = p.tax_code_num
+    WHERE d.year = {new_year}
+      AND d.tax_code_rate IS NULL
+  ") %>%
+    show(highlight = list(tax_code_rate = \(df) is.na(df$tax_code_rate)))
+}
+```
+
+### `tif_distribution`: `tax_code_rate` vs. `tax_code.tax_code_rate`
+
+Any TIF distributions whose tax code rates don't match the `tax_code` table.
 
 ```{r tif_dist_rate}
 q("
-  SELECT d.year, d.agency_num, d.tax_code_num,
-    d.tax_code_rate AS dist_rate, t.tax_code_rate
+  SELECT
+    d.year,
+    d.agency_num,
+    d.tax_code_num,
+    d.tax_code_rate AS dist_rate,
+    t.tax_code_rate
   FROM main.tif_distribution d
-  LEFT JOIN (SELECT DISTINCT year, tax_code_num, tax_code_rate
-             FROM main.tax_code) t
-    ON d.year = t.year AND d.tax_code_num = t.tax_code_num
+  LEFT JOIN (
+    SELECT DISTINCT
+      year,
+      tax_code_num,
+      tax_code_rate
+    FROM main.tax_code
+  ) t
+    ON d.year = t.year
+    AND d.tax_code_num = t.tax_code_num
   WHERE d.year IN ({prev_year}, {new_year})
-    AND (t.tax_code_rate IS NULL OR d.tax_code_rate IS NULL
-      OR ABS(d.tax_code_rate - t.tax_code_rate) > 0.001)
+    AND (
+      t.tax_code_rate IS NULL
+      OR d.tax_code_rate IS NULL
+      OR ABS(d.tax_code_rate - t.tax_code_rate) > 0.001
+    )
 ") %>%
-  show() %>%
-  count(year) %>%
-  show()
+  show(
+    highlight = list(
+      dist_rate = \(df) replace_na(df$dist_rate != df$tax_code_rate, TRUE),
+      tax_code_rate = \(df) replace_na(df$dist_rate != df$tax_code_rate, TRUE)
+    ),
+    no_rows_msg = "✅ All rates match"
+  )
 ```
 
-### tif_distribution: frozen EAV > total EAV, and pct out of range
+### `tif_distribution`: Frozen EAV > total EAV or percentage > 100%
+
+Aside from distribution percentages greater than 100%, these checks do not
+necessarily indicate errors, but if they increase rapidly it may indicate a
+hidden data error.
 
 ```{r tif_dist_ranges}
 q("
-  SELECT year,
+  SELECT
+    year,
     SUM(tax_code_frozen_eav > tax_code_eav) AS n_frozen_gt_eav,
-    SUM(tax_code_distribution_pct > 100) AS n_dist_pct_gt_100,
+    SUM(COALESCE(tax_code_distribution_pct, 0) > 100) AS n_dist_pct_gt_100,
     SUM(tax_code_revenue = 0) AS n_zero_revenue
   FROM main.tif_distribution
   WHERE year >= {new_year - 3}
   GROUP BY year
 ") %>%
-  show()
+  show(
+    highlight = list(n_dist_pct_gt_100 = \(df) df$n_dist_pct_gt_100 > 0),
+    no_rows_msg = "✅ Frozen EAV, total EAV, and percentages are all sensible"
+  )
 ```
 
-### tif: total revenue vs. sum of tif_distribution revenue
+### `tif`: total revenue vs. sum of `tif_distribution` revenue
+
+Some amount of mismatch here is expected due to rounding differences, but large
+mismatches (>1% difference) may indicate data errors.
 
 ```{r tif_total_revenue}
 q("
-  SELECT t.year,
+  SELECT
+    t.year,
     SUM(t.curr_year_revenue) AS tif_revenue,
     SUM(d.dist_revenue) AS tif_distribution_revenue
   FROM main.tif t
   LEFT JOIN main.tif_crosswalk c
-    ON t.year = c.year AND t.agency_num = c.agency_num_final
+    ON t.year = c.year
+    AND t.agency_num = c.agency_num_final
   LEFT JOIN (
-    SELECT year, agency_num, SUM(tax_code_revenue) AS dist_revenue
-    FROM main.tif_distribution GROUP BY 1, 2
-  ) d ON c.year = d.year AND c.agency_num_dist = d.agency_num
+    SELECT
+      year,
+      agency_num,
+      SUM(tax_code_revenue) AS dist_revenue
+    FROM main.tif_distribution
+    GROUP BY 1, 2
+  ) d
+    ON c.year = d.year
+    AND c.agency_num_dist = d.agency_num
   WHERE t.year >= {new_year - 3}
   GROUP BY t.year
 ") %>%
-  show()
+  mutate(
+    diff_pct = abs(tif_revenue - tif_distribution_revenue) /
+      pmax(abs(tif_revenue), abs(tif_distribution_revenue))
+  ) %>%
+  show(
+    highlight = list(
+      diff_pct = \(df) df$diff_pct > 0.01
+    )
+  )
 ```
 
-### pin_tif_distribution: PIN-level sums vs. tif_distribution
+### `pin_tif_distribution`: Total revenue by year
 
-```{r pin_tif_dist}
+```{r pin_tif_dist_total_revenue}
 q("
   SELECT year,
     COUNT(*) AS n_rows,
@@ -1384,30 +1453,58 @@ q("
   GROUP BY year
 ") %>%
   show()
+```
+
+### `pin_tif_distribution`: Mismatches with `tif_distribution`
+
+```{r pin_tif_dist_mismatches}
 q("
-  SELECT p.year, p.pin, p.tax_code_num AS pin_tax_code,
-    ptd.tax_code_num AS ptd_tax_code
+  SELECT
+    COALESCE(p.year, ptd.year) AS year,
+    COALESCE(p.pin, ptd.pin) AS pin,
+    p.tax_code_num AS pin_tax_code_num,
+    ptd.tax_code_num AS pin_tif_distribution_tax_code_num
   FROM main.pin_tif_distribution ptd
-  LEFT JOIN main.pin p ON ptd.year = p.year AND ptd.pin = p.pin
+  LEFT JOIN main.pin p
+    ON ptd.year = p.year
+    AND ptd.pin = p.pin
   WHERE ptd.year = {new_year}
     AND (p.pin IS NULL OR p.tax_code_num != ptd.tax_code_num)
 ") %>%
-  show() %>%
-  flag_if_rows(glue("{new_year} pin_tif_distribution PINs missing/mismatched"))
+  show(
+    highlight = list(
+      pin_tax_code_num = \(df) {
+        is.na(df$pin_tax_code_num) |
+          df$pin_tax_code_num != df$pin_tif_distribution_tax_code_num
+      },
+      pin_tif_distribution_tax_code_num = \(df) {
+        is.na(df$pin_tax_code_num) |
+          df$pin_tax_code_num != df$pin_tif_distribution_tax_code_num
+      }
+    ),
+    no_rows_msg = "✅ `pin_tif_distribution` matches `tif_distribution`"
+  )
 ```
 
 ## Tax bill accuracy
 
 `tax_bill()` accuracy on `r format(n_accuracy_pins, big.mark = ",")` random
-PINs per year (calculated vs. actual `tax_bill_total`). Uses the package code
-from this branch, pointed at the new DB.
+PINs per year, compared to `tax_bill_total`. Uses the package code from the
+current branch, pointed at the new DB.
 
-```{r accuracy}
+```{r tax_bill_accuracy}
 set.seed(2025)
 accuracy <- map_dfr(c(prev_year, new_year), function(yr) {
   pins <- q("
-    SELECT year, pin, class, tax_bill_total FROM main.pin
-    WHERE year = {yr} ORDER BY random() LIMIT {n_accuracy_pins}
+    SELECT
+      year,
+      pin,
+      class,
+      tax_bill_total
+    FROM main.pin
+    WHERE year = {yr}
+    ORDER BY random()
+    LIMIT {n_accuracy_pins}
   ")
   tax_bill(pins$year, pins$pin) %>%
     group_by(year, pin) %>%
@@ -1418,42 +1515,56 @@ accuracy <- map_dfr(c(prev_year, new_year), function(yr) {
 accuracy %>%
   group_by(year) %>%
   summarize(
-    n = n(),
-    n_no_calc = sum(is.na(calced_bill)),
+    n_pins = n(),
+    n_no_calced_bill = sum(is.na(calced_bill)),
     pct_within_10 = mean(abs(bill_diff) < 10, na.rm = TRUE),
     pct_within_1 = mean(abs(bill_diff) < 1, na.rm = TRUE),
     median_abs_diff = median(abs(bill_diff), na.rm = TRUE),
     total_actual = sum(tax_bill_total),
     total_calced = sum(calced_bill, na.rm = TRUE)
   ) %>%
-  show()
-accuracy_new <- accuracy %>% filter(year == new_year)
-if (mean(abs(accuracy_new$bill_diff) < 10, na.rm = TRUE) < 0.975) {
-  flag("Tax bill accuracy", glue("{new_year} < 97.5% of bills within $10"))
-}
+  show(
+    highlight = list(
+      n_no_calced_bill = \(df) df$n_no_calced_bill > 0,
+      pct_within_10 = \(df) df$pct_within_10 < 0.99,
+      pct_within_1 = \(df) df$pct_within_1 < 0.99,
+      median_abs_diff = \(df) df$median_abs_diff > 1
+    )
+  )
 ```
 
 ### `r new_year` accuracy by major class
 
 ```{r accuracy_by_class}
+accuracy_new <- accuracy %>% filter(year == new_year)
 accuracy_new %>%
   group_by(major_class = substr(class, 1, 1)) %>%
   summarize(
-    n = n(), pct_within_10 = mean(abs(bill_diff) < 10, na.rm = TRUE)
+    n_pins = n(),
+    pct_within_10 = mean(abs(bill_diff) < 10, na.rm = TRUE)
   ) %>%
-  show()
+  show(highlight = list(pct_within_10 = \(df) df$pct_within_10 < 0.99))
 ```
 
 ### `r new_year` worst-calculated bills
 
+These calculated bills are more than 10% different than the recorded tax bill.
+
 ```{r accuracy_worst}
 accuracy_new %>%
-  ungroup() %>%
-  arrange(desc(abs(bill_diff))) %>%
-  show(n = 20)
+  mutate(bill_diff_pct = bill_diff / pmax(calced_bill, tax_bill_total)) %>%
+  filter(abs(bill_diff_pct) > 0.1) %>%
+  arrange(desc(abs(bill_diff_pct))) %>%
+  show(
+    n = 100,
+    highlight = list(bill_diff_pct = \(df) abs(df$bill_diff_pct) > 0.1),
+    no_rows_msg = "✅ No calculated bills are more than 10% different"
+  )
 ```
 
-### `r new_year` sample tax bills vs. tax_bill()
+### `r new_year` sample tax bills vs. calculated bills
+
+These are the bills that we collect in `sample_tax_bills_summary.csv`.
 
 ```{r accuracy_sample_bills}
 sample_bills <- readr::read_csv(
