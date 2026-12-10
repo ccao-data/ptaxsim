@@ -1572,7 +1572,7 @@ tax_bill(sample_bills$year, sample_bills$pin) %>%
   show()
 ```
 
-# Pre-`r new_year` data: old DB vs. new DB
+# Pre-`r new_year` data: Old DB vs. new DB
 
 Each table is joined between the old and new DB on its primary key to count
 the following metrics:
@@ -1709,9 +1709,13 @@ only_examples <- function(t, side, n = 10) {
 ## Table-by-table comparisons
 
 ```{r compare_tables}
-# Run the comparison on every table. The pin table is by far the largest and
-# takes the most time
-comparisons <- map(set_names(tables), compare_table)
+# Run the comparison on every table except pin_geometry_raw, which is compared
+# separately below because most of its year ranges are expected to change. The
+# pin table is by far the largest and takes the most time
+comparisons <- map(
+  set_names(setdiff(tables, "pin_geometry_raw")),
+  compare_table
+)
 
 for (cmp in compact(comparisons)) {
   cat(glue(
@@ -1742,4 +1746,97 @@ for (cmp in compact(comparisons)) {
     }
   }
 }
+```
+
+## `pin_geometry_raw` year ranges and geometries
+
+The generic comparison above matches `pin_geometry_raw` rows on their full
+primary key, `(pin10, start_year, end_year)`. Ranges that were open in the old
+DB are expected to be extended to the new year, so those rows will appear as
+"only in one DB" above. To look for unexpected geometry changes, we instead
+cap the new DB's ranges at `r prev_year` and drop ranges that start later,
+since those only cover new data. After capping, we expect:
+
+1. Year ranges to be identical to the old DB
+2. Geometries to be identical for every range
+
+```{r geometry_ranges}
+geom_join <- glue("
+  o.pin10 = n.pin10
+  AND o.start_year = n.start_year
+  AND o.end_year = MIN(n.end_year, {prev_year})
+")
+
+q("
+  SELECT
+    'only in old DB' AS side,
+    o.pin10,
+    o.start_year,
+    o.end_year
+  FROM old.pin_geometry_raw o
+  LEFT JOIN main.pin_geometry_raw n
+    ON {geom_join} AND n.start_year <= {prev_year}
+  WHERE n.pin10 IS NULL
+  UNION ALL
+  SELECT
+    'only in new DB',
+    n.pin10,
+    n.start_year,
+    MIN(n.end_year, {prev_year})
+  FROM main.pin_geometry_raw n
+  LEFT JOIN old.pin_geometry_raw o
+    ON {geom_join}
+  WHERE n.start_year <= {prev_year}
+    AND o.pin10 IS NULL
+") %>%
+  show(
+    highlight = list(side = \(df) rep(TRUE, nrow(df))),
+    no_rows_msg = "✅ Year ranges match the old DB"
+  )
+```
+
+```{r geometry_diffs}
+q("
+  SELECT
+    n.pin10,
+    n.start_year,
+    o.end_year
+  FROM old.pin_geometry_raw o
+  JOIN main.pin_geometry_raw n
+    ON {geom_join}
+    AND n.start_year <= {prev_year}
+  WHERE o.geometry != n.geometry
+") %>%
+  show(
+    highlight = list(pin10 = \(df) rep(TRUE, nrow(df))),
+    no_rows_msg = "✅ Geometries match the old DB for all overlapping ranges"
+  )
+```
+
+For reference, here is what is new in `r new_year`:
+
+```{r geometry_new}
+q("
+  SELECT
+    (
+      SELECT COUNT(*)
+      FROM (
+        SELECT DISTINCT pin10 FROM main.pin_geometry_raw
+        EXCEPT
+        SELECT DISTINCT pin10 FROM old.pin_geometry_raw
+      )
+    ) AS n_new_pin10s,
+    (
+      SELECT COUNT(*)
+      FROM main.pin_geometry_raw
+      WHERE start_year >= {new_year}
+    ) AS n_ranges_starting_in_new_year,
+    (
+      SELECT COUNT(*)
+      FROM main.pin_geometry_raw
+      WHERE start_year <= {prev_year}
+        AND end_year >= {new_year}
+    ) AS n_ranges_extended
+") %>%
+  show()
 ```
