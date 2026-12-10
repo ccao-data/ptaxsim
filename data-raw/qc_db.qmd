@@ -48,8 +48,9 @@ database versions (corresponding to the `old_version` and `new_version` params,
 respectively) into the root of the repository, e.g.:
 
 ```bash
+base=https://ccao-data-public-us-east-1.s3.amazonaws.com/ptaxsim
 for v in 2024.0.0 2025.0.0; do
-  curl -O https://ccao-data-public-us-east-1.s3.amazonaws.com/ptaxsim/ptaxsim-$v.db.bz2
+  curl -O $base/ptaxsim-$v.db.bz2
   bzip2 -d ptaxsim-$v.db.bz2
 done
 ```
@@ -74,9 +75,9 @@ change. To force a full re-run, pass `--cache-refresh` to `quarto render`.
 -->
 
 <!--
-Some custom styles to aid with table display. We could probably get these
-features out of the box if we used the `kableExtras` package, but so far we
-don't think the functionality we want is worth the added dependency.
+Custom styles to aid with table display. We could probably get these features
+out of the box if we used the `kableExtras` package, but so far we don't think
+the functionality we need is worth the added dependency.
 -->
 ```{=html}
 <style>
@@ -206,11 +207,16 @@ show <- function(
       mutate(
         across(
           where(is.numeric),
-          \(v) if (is_pct_col(cur_column())) {
-            if_else(is.na(v), NA_character_, paste0(fmt_num(v * 100), "%"))
-          } else {
-            # Years shouldn't get thousands separators
-            fmt_num(v, big.mark = if (grepl("year", cur_column())) "" else ",")
+          \(v) {
+            if (is_pct_col(cur_column())) {
+              if_else(is.na(v), NA_character_, paste0(fmt_num(v * 100), "%"))
+            } else {
+              # Years shouldn't get thousands separators
+              fmt_num(
+                v,
+                big.mark = if (grepl("year", cur_column())) "" else ","
+              )
+            }
           }
         )
       )
@@ -287,7 +293,9 @@ new_tables <- c(tables, "metadata")
 if (!setequal(old_tables, new_tables)) {
   tibble(table = sort(union(old_tables, new_tables))) %>%
     mutate(
-      status = if_else(table %in% old_tables, "only in old DB", "only in new DB")
+      status = if_else(
+        table %in% old_tables, "only in old DB", "only in new DB"
+      )
     ) %>%
     filter(!(table %in% old_tables & table %in% new_tables)) %>%
     show(highlight = list(status = \(df) rep(TRUE, nrow(df))))
@@ -312,7 +320,7 @@ schema_diff <- map_dfr(tables, function(t) {
     suffix = c("_old", "_new")
   ) %>%
     filter(
-      type_old %in% NA | type_new %in% NA | type_old != type_new |
+      is.na(type_old) | is.na(type_new) | type_old != type_new |
         notnull_old != notnull_new | pk_old != pk_new
     ) %>%
     mutate(table = t, .before = 1)
@@ -331,7 +339,7 @@ ddl_diff <- full_join(
   q("SELECT name, sql AS sql_new FROM main.sqlite_master WHERE type='table'"),
   by = "name"
 ) %>%
-  filter(sql_old %in% NA | sql_new %in% NA | sql_old != sql_new)
+  filter(is.na(sql_old) | is.na(sql_new) | sql_old != sql_new)
 if (nrow(ddl_diff) > 0) {
   cat(
     "⚠️ Tables with changed DDL:",
@@ -392,7 +400,9 @@ row_counts %>%
       # We expect cpi to be missing for the current year
       cpi = \(df) df$year >= 1992 & df$year < new_year & df$cpi == 0,
       pin = \(df) df$year >= 2006 & df$pin == 0,
-      pin_tif_distribution = \(df) df$year >= 2024 & df$pin_tif_distribution == 0,
+      pin_tif_distribution = \(df) {
+        df$year >= 2024 & df$pin_tif_distribution == 0
+      },
       tax_code = \(df) df$year >= 2006 & df$tax_code == 0,
       tif = \(df) df$year >= 2006 & df$tif == 0,
       tif_crosswalk = \(df) df$year >= 2006 & df$tif_crosswalk == 0,
@@ -629,7 +639,10 @@ agency_churn <- q("
     i.agency_name,
     i.major_type,
     i.minor_type,
-    CASE WHEN p.agency_num IS NULL THEN '➕ added' ELSE '❌ dropped' END AS status,
+    CASE
+      WHEN p.agency_num IS NULL THEN '➕ added'
+      ELSE '❌ dropped'
+    END AS status,
     COALESCE(n.total_final_levy, p.total_final_levy) AS total_final_levy
   FROM (SELECT * FROM main.agency WHERE year = {new_year}) n
   FULL OUTER JOIN (SELECT * FROM main.agency WHERE year = {prev_year}) p
@@ -811,7 +824,8 @@ fund_recon %>%
       abs(agency_total_levy - fund_levy_plus_loss) > 10,
       na.rm = TRUE
     ),
-    n_rate_mismatch = sum(abs(agency_total_final_rate - fund_final_rate) > 0.001,
+    n_rate_mismatch = sum(
+      abs(agency_total_final_rate - fund_final_rate) > 0.001,
       na.rm = TRUE
     )
   ) %>%
@@ -929,7 +943,10 @@ tc_rate <- q("
   show(
     highlight = list(
       min_tc_rate = \(df) df$min_tc_rate != df$max_tc_rate,
-      max_tc_rate = \(df) df$min_tc_rate != df$max_tc_rate | abs(df$max_tc_rate - df$sum_agency_rate) > 0.001,
+      max_tc_rate = \(df) {
+        df$min_tc_rate != df$max_tc_rate |
+          abs(df$max_tc_rate - df$sum_agency_rate) > 0.001
+      },
       sum_agency_rate = \(df) abs(df$max_tc_rate - df$sum_agency_rate) > 0.001
     ),
     no_rows_msg = "✅ All tax code rates match"
@@ -965,8 +982,14 @@ q("
   show(
     highlight = list(
       min_rate = \(df) df$min_rate != df$max_rate,
-      max_rate = \(df) df$min_rate != df$max_rate | abs(df$max_rate - df$total_final_rate) > 0.001,
-      total_final_rate = \(df) is.na(df$total_final_rate) | abs(df$max_rate - df$total_final_rate) > 0.001
+      max_rate = \(df) {
+        df$min_rate != df$max_rate |
+          abs(df$max_rate - df$total_final_rate) > 0.001
+      },
+      total_final_rate = \(df) {
+        is.na(df$total_final_rate) |
+          abs(df$max_rate - df$total_final_rate) > 0.001
+      }
     ),
     no_rows_msg = "✅ All agency rates match"
   )
@@ -1171,7 +1194,9 @@ q("
       # dropped, but rev_prev was non-zero
       rev_prev = \(df) df$status == tif_status$dropped & df$rev_prev > 0,
       # added, but start year is not the current year
-      first_year = \(df) df$status == tif_status$added & df$first_year != new_year,
+      first_year = \(df) {
+        df$status == tif_status$added & df$first_year != new_year
+      },
       # cancelled, but rev_new is non-zero
       rev_new = \(df) df$status == tif_status$cancelled & df$rev_new > 0
     )
@@ -1279,7 +1304,8 @@ q("
   arrange(desc(year)) %>%
   show(
     highlight = list(issue = \(df) df$year == new_year & !is.na(df$issue)),
-    no_rows_msg = "✅ All TIFs match between `tif_distribution` and `tif_crosswalk`"
+    no_rows_msg =
+      "✅ All TIFs match between `tif_distribution` and `tif_crosswalk`"
   )
 ```
 
@@ -1719,7 +1745,8 @@ comparisons <- map(set_names(tables), compare_table)
 
 for (cmp in compact(comparisons)) {
   cat(glue(
-    "\n\n### `{cmp$table}` (PK: {paste0('`', cmp$pk, '`', collapse = ', ')})\n\n"
+    "\n\n### `{cmp$table}` ",
+    "(PK: {paste0('`', cmp$pk, '`', collapse = ', ')})\n\n"
   ))
   changed_cols <- cmp$changed %>% filter(n_changed > 0)
   if (nrow(cmp$only) == 0 && nrow(changed_cols) == 0) {
