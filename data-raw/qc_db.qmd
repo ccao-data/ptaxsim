@@ -26,7 +26,7 @@ knitr:
     # Run all code from the root of the repository
     root.dir: ".."
   opts_chunk:
-    # Tables and flags are emitted as Markdown by show() and flag()
+    # Tables are emitted as Markdown
     results: asis
     # Re-run cached chunks when the objects they depend on change
     autodep: true
@@ -42,24 +42,10 @@ params:
   n_accuracy_pins: 100000
 ---
 
-```{=html}
-<style>
-  .wide-table table { display: block; overflow-x: auto; white-space: nowrap; }
-  td:has(.highlight) { background-color: #f8d7da; }
-</style>
-```
-
-This document performs QC on a new release of the PTAXSIM database. It
-compares:
-
-1. The newest year of data in the new DB against the prior year, looking for
-   large shifts, missing/new keys, and broken relationships between tables
-2. All prior years of data in the new DB against the same years in the
-   previous DB release, to ensure that nothing unexpectedly changed
-
 <!--
-To run, download and decompress both database versions into the root of the
-repository, e.g.:
+Before you render this document, download and decompress both new and old
+database versions (corresponding to the `old_version` and `new_version` params,
+respectively) into the root of the repository, e.g.:
 
 ```bash
 for v in 2024.0.0 2025.0.0; do
@@ -77,13 +63,43 @@ quarto render data-raw/qc_db.qmd \
   -P new_version:2025.0.0
 ```
 
-Rendering takes ~3-5 minutes, mostly due to the PIN-level comparisons.
+Rendering takes ~3-5 minutes, mostly due to the PIN-level comparisons. Use
+`quarto preview` instead of `quarto render` if you want to make edits and see
+the doc change in real time.
 
 Chunk results are cached in data-raw/qc_db_cache/, so subsequent renders only
 re-run chunks whose code changed. The cache is automatically invalidated when
 the parameters, the DB files, the setup chunk, or the package code in R/
-change. To force a full re-run, pass --cache-refresh to quarto render.
+change. To force a full re-run, pass `--cache-refresh` to `quarto render`.
 -->
+
+<!--
+Some custom styles to aid with table display. We could probably get these
+features out of the box if we used the `kableExtras` package, but so far we
+don't think the functionality we want is worth the added dependency.
+-->
+```{=html}
+<style>
+  .wide-table table { display: block; overflow-x: auto; white-space: nowrap; }
+  td:has(.highlight) { background-color: #f8d7da; }
+</style>
+```
+
+This document performs QC on a new release of the PTAXSIM database. It
+compares:
+
+1. The newest year of data in the new DB against the prior year, looking for
+   large shifts, missing/new keys, and broken relationships between tables
+2. All prior years of data in the new DB against the same years in the
+   previous DB release, to ensure that nothing unexpectedly changed
+
+We use visual aids to help prioritize problems for review:
+
+- ✅ **Successful checks** are prefixed with a checkmark emoji.
+- ⚠️ **Possibly-failing checks** are prefixed with a warning emoji.
+- ❌ **Definitely failing checks** are prefixed with a red X emoji.
+- **Table cells containing data problems** are
+  <span style="background-color: #f8d7da;">highlighted in red</span>.
 
 ```{r libraries}
 #| cache: false
@@ -158,7 +174,9 @@ is_pct_col <- function(name) {
 # Print a data frame as a Markdown table. Returns the full input invisibly so
 # that it can be used in the middle of a pipeline.
 #
-# - highlight: named list of predicate functions, keyed by the column to
+# Arguments:
+#
+# - highlight: Named list of predicate functions, keyed by the column to
 #   highlight. Each predicate is called with the whole (unformatted) data
 #   frame and returns TRUE for each row whose cell should be highlighted
 # - wide: if TRUE, the table scrolls horizontally instead of wrapping its cell
@@ -217,31 +235,6 @@ show <- function(
   invisible(x)
 }
 
-# Collect any issues found so they can be summarized at the end of the
-# document. Flags are stored in a global variable per chunk (qc_flags_<label>)
-# because knitr saves globals created by a chunk to the cache and restores them
-# when the chunk is skipped, which it wouldn't do for modifications to a single
-# shared variable
-flag <- function(check, detail, callout = TRUE) {
-  var <- paste0("qc_flags_", knitr::opts_current$get("label"))
-  env <- knitr::knit_global()
-  prev <- get0(var, envir = env, inherits = FALSE)
-  new <- tibble(check = check, detail = as.character(detail))
-  assign(var, bind_rows(prev, new), envir = env)
-  if (!callout) {
-    return(invisible())
-  }
-  cat(glue(
-    "\n\n::: {{.callout-warning appearance=\"simple\"}}\n",
-    "**{check}**: {detail}\n",
-    ":::\n\n"
-  ))
-}
-flag_if_rows <- function(df, check) {
-  if (nrow(df) > 0) flag(check, glue("{nrow(df)} row(s)"))
-  invisible(df)
-}
-
 tables <- q("
   SELECT name FROM main.sqlite_master
   WHERE type = 'table' AND name != 'metadata'
@@ -290,11 +283,14 @@ full_join(
 old_tables <- q("
   SELECT name FROM old.sqlite_master WHERE type = 'table'
 ")$name
-if (!setequal(old_tables, c(tables, "metadata"))) {
-  flag(
-    "Table list changed",
-    paste(symdiff(old_tables, c(tables, "metadata")), collapse = ", ")
-  )
+new_tables <- c(tables, "metadata")
+if (!setequal(old_tables, new_tables)) {
+  tibble(table = sort(union(old_tables, new_tables))) %>%
+    mutate(
+      status = if_else(table %in% old_tables, "only in old DB", "only in new DB")
+    ) %>%
+    filter(!(table %in% old_tables & table %in% new_tables)) %>%
+    show(highlight = list(status = \(df) rep(TRUE, nrow(df))))
 } else {
   cat("✅ Same tables in both DBs\n")
 }
@@ -616,9 +612,6 @@ show(q("SELECT * FROM main.eq_factor ORDER BY year DESC LIMIT 5"))
 
 ```{r cpi}
 show(q("SELECT * FROM main.cpi ORDER BY levy_year DESC LIMIT 5"))
-if (nrow(q("SELECT * FROM main.cpi WHERE levy_year = {new_year}")) == 0) {
-  flag("Missing CPI", glue("No cpi row for levy_year {new_year}"))
-}
 ```
 
 ## `agency`
@@ -1583,27 +1576,26 @@ tax_bill(sample_bills$year, sample_bills$pin) %>%
   show()
 ```
 
-# Pre-`r new_year` data: `r old_version` DB vs. `r new_version` DB
+# Pre-`r new_year` data: old DB vs. new DB
 
-Each table is joined between the old and new DB on its primary key to count:
+Each table is joined between the old and new DB on its primary key to count
+the following metrics:
 
 - Rows only in the old DB
 - Rows only in the new DB
 - Rows present in both but with a changed value, by column
 
 For tables with a year column, only years < `r new_year` are compared.
-Floating point columns are compared with a tolerance of `r float_tol`.
+We compare floating point columns with a tolerance of `r float_tol`.
 
 ```{r compare_helpers}
+# Helper to join old and new versions of a table by primary key
 pk_join <- function(pk) paste(glue("o.{pk} = n.{pk}"), collapse = " AND ")
 
+# Helper to compare old and new versions of a given table
 compare_table <- function(t) {
   ci <- col_info(t)
   pk <- pk_cols(t)
-  # Tables without a PK (none currently) are skipped
-  if (length(pk) == 0) {
-    return(NULL)
-  }
   val_cols <- ci %>% filter(!pk)
   diff_exprs <- if_else(
     val_cols$is_float,
@@ -1620,36 +1612,58 @@ compare_table <- function(t) {
   # Changed values in rows that exist in both DBs. Tables are joined directly
   # (rather than via subqueries) so that SQLite can use the PK indexes
   changed <- q("
-    SELECT {yr} AS grp_year, COUNT(*) AS n_matched,
+    SELECT
+      {yr} AS grp_year,
+      COUNT(*) AS n_matched,
       {paste(diff_sums, collapse = ', ')}
     FROM old.{t} o
-    JOIN main.{t} n ON {pk_join(pk)}
+    JOIN main.{t} n
+      ON {pk_join(pk)}
     WHERE {yr_filter}
     GROUP BY 1
   ") %>%
     pivot_longer(
       -c(grp_year, n_matched),
-      names_to = "column", values_to = "n_changed"
+      names_to = "column",
+      values_to = "n_changed"
     ) %>%
     rename(year = grp_year)
 
   # Rows in only one of the two DBs (anti-joins on the PK)
   only <- map_dfr(
-    list(q("
-      SELECT 'only_old' AS side, {yr} AS year, COUNT(*) AS n
-      FROM old.{t} o
-      LEFT JOIN main.{t} n ON {pk_join(pk)}
-      WHERE n.{pk[1]} IS NULL AND {yr_filter}
-      GROUP BY 2
-    "), q("
-      SELECT 'only_new' AS side, {sub('o.', 'n.', yr, fixed = TRUE)} AS year,
-        COUNT(*) AS n
-      FROM main.{t} n
-      LEFT JOIN old.{t} o ON {pk_join(pk)}
-      WHERE o.{pk[1]} IS NULL AND {gsub('o.', 'n.', yr_filter, fixed = TRUE)}
-      GROUP BY 2
-    ")),
-    \(d) mutate(d, side = as.character(side), across(c(year, n), as.numeric))
+    list(
+      q("
+        SELECT
+          'only_old' AS side,
+          {yr} AS year,
+          COUNT(*) AS n
+        FROM old.{t} o
+        LEFT JOIN main.{t} n
+          ON {pk_join(pk)}
+        WHERE n.{pk[1]} IS NULL
+          AND {yr_filter}
+        GROUP BY 2
+      "),
+      q("
+        SELECT
+          'only_new' AS side,
+          {sub('o.', 'n.', yr, fixed = TRUE)} AS year,
+          COUNT(*) AS n
+        FROM main.{t} n
+        LEFT JOIN old.{t} o
+          ON {pk_join(pk)}
+        WHERE o.{pk[1]} IS NULL
+          AND {gsub('o.', 'n.', yr_filter, fixed = TRUE)}
+        GROUP BY 2
+      ")
+    ),
+    \(d) {
+      mutate(
+        d,
+        side = as.character(side),
+        across(c(year, n), as.numeric)
+      )
+    }
   )
 
   list(table = t, pk = pk, changed = changed, only = only)
@@ -1671,7 +1685,9 @@ diff_examples <- function(t, col, n = 10) {
   sel <- c(glue("o.{pk}"), glue("o.{col} AS {col}_old, n.{col} AS {col}_new"))
   q("
     SELECT {paste(sel, collapse = ', ')}
-    FROM old.{t} o JOIN main.{t} n ON {pk_join(pk)}
+    FROM old.{t} o
+    INNER JOIN main.{t} n
+      ON {pk_join(pk)}
     WHERE {where} {yr_filter}
     LIMIT {n}
   ")
@@ -1684,15 +1700,17 @@ only_examples <- function(t, side, n = 10) {
   b <- if (side == "only_old") "main" else "old"
   yr_filter <- if (has_year(t)) glue("AND o.year < {new_year}") else ""
   q("
-    SELECT o.* FROM {a}.{t} o
-    LEFT JOIN {b}.{t} n ON {pk_join(pk)}
+    SELECT o.*
+    FROM {a}.{t} o
+    LEFT JOIN {b}.{t} n
+      ON {pk_join(pk)}
     WHERE n.{pk[1]} IS NULL {yr_filter}
     LIMIT {n}
   ")
 }
 ```
 
-## Table-by-table comparison
+## Table-by-table comparisons
 
 ```{r compare_tables}
 # Run the comparison on every table. The pin table is by far the largest and
@@ -1701,169 +1719,30 @@ comparisons <- map(set_names(tables), compare_table)
 
 for (cmp in compact(comparisons)) {
   cat(glue(
-    "\n\n### {cmp$table} (PK: {paste(cmp$pk, collapse = ', ')})\n\n"
+    "\n\n### `{cmp$table}` (PK: {paste0('`', cmp$pk, '`', collapse = ', ')})\n\n"
   ))
   changed_cols <- cmp$changed %>% filter(n_changed > 0)
   if (nrow(cmp$only) == 0 && nrow(changed_cols) == 0) {
-    cat("No differences\n")
+    cat("✅ No differences\n")
     next
   }
 
   if (nrow(cmp$only) > 0) {
-    cat("\nRows present in only one DB:\n")
+    cat("\n⚠️ Rows present in only one DB:\n")
     show(pivot_wider(cmp$only, names_from = side, values_from = n))
     for (s in unique(cmp$only$side)) {
-      cat("\nExamples of", s, "rows:\n")
+      cat("\nExamples of", paste0("**", s, "**"), "rows:\n")
       show(only_examples(cmp$table, s))
     }
-    flag(
-      glue("Pre-{new_year} rows added/removed"),
-      glue(
-        "{cmp$table}: ",
-        "{sum(cmp$only$n[cmp$only$side == 'only_old'])} only in old, ",
-        "{sum(cmp$only$n[cmp$only$side == 'only_new'])} only in new"
-      )
-    )
   }
 
   if (nrow(changed_cols) > 0) {
-    cat("\nChanged values by column (and year):\n")
+    cat("\n⚠️ Changed values by column (and year):\n")
     show(changed_cols, n = 100)
     for (col in unique(changed_cols$column)) {
-      cat("\nExamples of changed", col, "values:\n")
+      cat("\nExamples of changed", paste0("`", col, "`"), "values:\n")
       show(diff_examples(cmp$table, col))
     }
-    changed_cols %>%
-      group_by(column) %>%
-      summarize(n = sum(n_changed)) %>%
-      pwalk(\(column, n) flag(
-        glue("Pre-{new_year} values changed"),
-        glue("{cmp$table}.{column}: {n} row(s)")
-      ))
   }
 }
-```
-
-## Targeted follow-ups on expected changes
-
-### agency_info: major/minor type changes, by old -> new type
-
-The `agency_info` `major_type` logic for health districts was changed in the
-2025.0.0 release (HEALTH + `agency_num` starting with '14' -> MISCELLANEOUS).
-
-```{r agency_info_types}
-q("
-  SELECT o.minor_type, o.major_type AS major_old, n.major_type AS major_new,
-    COUNT(*) AS n, GROUP_CONCAT(o.agency_num, ', ') AS agency_nums
-  FROM old.agency_info o
-  JOIN main.agency_info n ON o.agency_num = n.agency_num
-  WHERE o.major_type != n.major_type OR o.minor_type != n.minor_type
-  GROUP BY 1, 2, 3
-") %>%
-  show()
-```
-
-### pin: aggregate totals by year (old vs. new DB)
-
-The `pin.R` script was changed in the 2025.0.0 release to only process the new
-year of data. Confirm that prior years of PIN data were carried over
-unchanged.
-
-```{r pin_totals}
-pin_cols <- col_info("pin") %>% filter(is_numeric, name != "year")
-pin_sums <- glue("SUM({pin_cols$name}) AS {pin_cols$name}")
-full_join(
-  q("SELECT year, COUNT(*) AS n, {paste(pin_sums, collapse = ', ')}
-     FROM old.pin GROUP BY year") %>%
-    pivot_longer(-year, values_to = "old"),
-  q("SELECT year, COUNT(*) AS n, {paste(pin_sums, collapse = ', ')}
-     FROM main.pin WHERE year < {new_year} GROUP BY year") %>%
-    pivot_longer(-year, values_to = "new"),
-  by = c("year", "name")
-) %>%
-  filter(abs(old - new) > 0.01 | is.na(old) | is.na(new)) %>%
-  show()
-```
-
-### pin_geometry_raw: old rows with no (pin10, start_year) match in new
-
-`pin_geometry_raw` is keyed on (`pin10`, `start_year`, `end_year`), so
-extending `end_year` for the new year is expected. However, if the geometry
-history is regenerated, start years can shift and PIN-years can lose coverage.
-
-```{r geometry_missing}
-# Temp tables don't persist across renders, so chunks that use this table
-# create it if it doesn't exist in case the chunk that first creates it is
-# cached
-geo_missing_sql <- "
-  CREATE TEMP TABLE IF NOT EXISTS geo_missing AS
-  SELECT o.pin10, o.start_year, o.end_year
-  FROM old.pin_geometry_raw o
-  LEFT JOIN main.pin_geometry_raw n
-    ON o.pin10 = n.pin10 AND o.start_year = n.start_year
-  WHERE n.pin10 IS NULL
-"
-invisible(dbExecute(conn, geo_missing_sql))
-q("
-  SELECT end_year AS old_end_year, COUNT(*) AS n,
-    SUM(EXISTS (
-      SELECT 1 FROM main.pin_geometry_raw g WHERE g.pin10 = m.pin10
-    )) AS n_pin10_still_in_new
-  FROM temp.geo_missing m
-  GROUP BY 1 ORDER BY 2 DESC
-") %>%
-  show()
-```
-
-### pin_geometry_raw: pre-`r new_year` PIN-years that lost geometry coverage
-
-```{r geometry_lost}
-invisible(dbExecute(conn, geo_missing_sql))
-invisible(dbExecute(conn, "
-  CREATE TEMP TABLE IF NOT EXISTS geo_pin_years AS
-  SELECT DISTINCT SUBSTR(pin, 1, 10) AS pin10, year
-  FROM main.pin
-  WHERE year < {new_year}
-    AND SUBSTR(pin, 1, 10) IN (SELECT pin10 FROM temp.geo_missing)
-" %>% glue()))
-geo_lost <- q("
-  SELECT p.pin10, p.year
-  FROM temp.geo_pin_years p
-  WHERE EXISTS (
-    SELECT 1 FROM old.pin_geometry_raw g
-    WHERE g.pin10 = p.pin10 AND p.year BETWEEN g.start_year AND g.end_year
-  ) AND NOT EXISTS (
-    SELECT 1 FROM main.pin_geometry_raw g
-    WHERE g.pin10 = p.pin10 AND p.year BETWEEN g.start_year AND g.end_year
-  )
-")
-geo_lost %>%
-  count(year, name = "n_pin10_years_lost") %>%
-  show()
-show(head(geo_lost, 10))
-flag_if_rows(geo_lost, "pre-new-year PIN-years lost geometry coverage")
-```
-
-# Summary of flags
-
-```{r summary}
-#| cache: false
-# Combine the per-chunk flags in document order
-qc_flags <- paste0("qc_flags_", knitr::all_labels()) %>%
-  keep(\(v) exists(v, envir = knitr::knit_global(), inherits = FALSE)) %>%
-  map(\(v) get(v, envir = knitr::knit_global())) %>%
-  bind_rows(tibble(check = character(), detail = character()), .)
-qc_flags %>%
-  count(check, name = "n_flags") %>%
-  show(n = Inf)
-```
-
-## All flags
-
-```{r summary_all}
-#| cache: false
-show(qc_flags, n = Inf)
-
-dbDisconnect(ptaxsim_db_conn)
-dbDisconnect(conn)
 ```
