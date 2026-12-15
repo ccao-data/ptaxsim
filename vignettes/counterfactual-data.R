@@ -8,14 +8,14 @@ library(bit64)
 library(tidyverse)   # needs dplyr >= 1.1.0 (for `.by`); data.table is called via `::`
 
 # --- 0. Parameters (the only things you should need to change) ---------------
-tax_year                  <- 2024
+tax_year                  <- 2025
 counterfactual_class_list <- c("100", "190")
 counterfactual_LOA_change <- 0.25 / 0.10          # = 2.5
 
 # Quick test mode: set to a few tax codes (e.g. c("72082", "73105")) to only
 # calculate bills for those. Set to NULL to run every PIN in Cook County.
 # (Agency totals below always use ALL vacant PINs, so results stay correct.)
-run_tax_codes <- c("72082", "73105")
+run_tax_codes <- NULL
 
 chunk_size <- 25000   # PINs per tax_bill() call
 
