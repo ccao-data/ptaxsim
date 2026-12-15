@@ -276,12 +276,21 @@ if (!setequal(old_tables, new_tables)) {
 
 ## Column differences
 
-If a column has a `pk_{old|new}` value of 1, it means that the column is part
-of its table's primary key. A value of 0 means it is not part of the primary
-key.
+If a table displays below, it means one or more column schemas differ between
+the old and new versions of the database. Here's what each column in the table
+means:
+
+- `type_old` displays the data type for the column in the old version of the
+  DB, while `type_new` displays the type in the new version.
+- If a column has a `pk_{old|new}` value of `TRUE`, it means that the column is
+  part of its table's primary key. A value of `FALSE` means it is not part of
+  the primary key.
+- If a column has a `notnull_{old|new}` value of `TRUE`, it means that the
+  column has a not-null constraint in the DB. A value of `FALSE` indicates no
+  constraint.
 
 ```{r column_differences}
-schema_diff <- map_dfr(tables, function(t) {
+map_dfr(tables, function(t) {
   cols <- c("name", "type", "notnull", "pk")
   full_join(
     q("PRAGMA old.table_info({t})")[cols],
@@ -293,9 +302,36 @@ schema_diff <- map_dfr(tables, function(t) {
       is.na(type_old) | is.na(type_new) | type_old != type_new |
         notnull_old != notnull_new | pk_old != pk_new
     ) %>%
-    mutate(table = t, .before = 1)
-})
-show(schema_diff)
+    mutate(table = t)
+}) %>%
+  # Boolean schema columns are 0 and 1 by default, so convert them to bools
+  # for display to the end user
+  mutate(across(
+    matches("^(pk|notnull)_(old|new)$"),
+    \(x) as.character(as.logical(x))
+  )) %>%
+  rename(column = name) %>%
+  relocate(
+    table, column,
+    type_old, type_new,
+    pk_old, pk_new,
+    notnull_old, notnull_new
+  ) %>%
+  show(
+    highlight = list(
+      type_old = \(df) {
+        is.na(df$type_old) | is.na(df$type_new) | df$type_old != df$type_new
+      },
+      type_new = \(df) {
+        is.na(df$type_old) | is.na(df$type_new) | df$type_old != df$type_new
+      },
+      notnull_old = \(df) df$notnull_old != df$notnull_new,
+      notnull_new = \(df) df$notnull_old != df$notnull_new,
+      pk_old = \(df) df$pk_old != df$pk_new,
+      pk_new = \(df) df$pk_old != df$pk_new
+    ),
+    no_rows_msg = "✅ All column schemas match between old and new DBs"
+  )
 ```
 
 ## Table DDL differences
