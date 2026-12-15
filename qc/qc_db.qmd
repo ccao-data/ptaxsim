@@ -580,10 +580,11 @@ yoy_stats %>%
 
 ### Min and max values
 
-Cells are highlighted red if the minimum or maximum value has changed since the
-prior year of data. Unlike other tables, this doesn't necessarily indicate an
-error, since we expect minimums and maximums to sometimes change if a new year
-of data exceeds the range of a prior year.
+Cells are <span style="background-color: #f8d7da;">highlighted in red</span> if
+**the sign of the minimum or maximum value has changed since the prior year of
+data**. Unlike other tables, this doesn't necessarily indicate an error, since
+we expect minimums and maximums to sometimes extend beyond the bounds of prior
+years.
 
 ```{r yoy_min_max}
 yoy_stats %>%
@@ -594,10 +595,10 @@ yoy_stats %>%
   show(
     n = Inf,
     highlight = list(
-      prev_min = \(df) df$prev_min != df$new_min,
-      new_min = \(df) df$prev_min != df$new_min,
-      prev_max = \(df) df$prev_max != df$new_max,
-      new_max = \(df) df$prev_max != df$new_max
+      prev_min = \(df) sign(df$prev_min) != sign(df$new_min),
+      new_min = \(df) sign(df$prev_min) != sign(df$new_min),
+      prev_max = \(df) sign(df$prev_max) != sign(df$new_max),
+      new_max = \(df) sign(df$prev_max) != sign(df$new_max)
     )
   )
 ```
