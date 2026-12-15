@@ -255,23 +255,25 @@ full_join(
 
 ## Table existence
 
+This section checks for tables that are only in the old version of the database
+and not the new one, and vice versa.
+
 ```{r table_existence}
 old_tables <- q("
   SELECT name FROM old.sqlite_master WHERE type = 'table'
 ")$name
 new_tables <- c(tables, "metadata")
-if (!setequal(old_tables, new_tables)) {
-  tibble(table = sort(union(old_tables, new_tables))) %>%
-    mutate(
-      status = if_else(
-        table %in% old_tables, "only in old DB", "only in new DB"
-      )
-    ) %>%
-    filter(!(table %in% old_tables & table %in% new_tables)) %>%
-    show(highlight = list(status = \(df) rep(TRUE, nrow(df))))
-} else {
-  cat("✅ Same tables in both DBs\n")
-}
+tibble(table = sort(union(old_tables, new_tables))) %>%
+  mutate(
+    status = if_else(
+      table %in% old_tables, "only in old DB", "only in new DB"
+    )
+  ) %>%
+  filter(!(table %in% old_tables & table %in% new_tables)) %>%
+  show(
+    highlight = list(status = \(df) rep(TRUE, nrow(df))),
+    no_rows_msg = "✅ Same tables in both DBs"
+  )
 ```
 
 ## Column differences
