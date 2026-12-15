@@ -193,7 +193,7 @@ ggsave(
 
 <br>
 
-knitr::include_graphics("map_vacant_parcels_polygons_tif.png")
+knitr::include_graphics("vignettes/images/map_vacant_parcels_polygons_tif.png")
 
 The Northwest and Southern regions of Cook County contain the largest share of vacant land. This vacant land is largely concentrated in industrial regions along the O'Hare corridor in Elk Grove Village and in the industrial region of the South Side centered around Chicago Heights.
 
@@ -313,7 +313,7 @@ ggsave(
 
 <br>
 
-knitr::include_graphics("map_vacant_share_by_municipality.png")
+knitr::include_graphics("vignettes/images/map_vacant_share_by_municipality.png")
 
 # Building the counterfactual
 
@@ -676,7 +676,7 @@ ggsave(
 
 <br>
 
-knitr::include_graphics("map_taxcode_rate_change.png")
+knitr::include_graphics("vignettes/images/map_taxcode_rate_change.png")
 
 We can also look at which taxing agencies would see the largest change in their own tax rate.
 
@@ -799,13 +799,13 @@ township_text <- function(type, label) {
 
 `r township_text("Residential", "residential")`
 
-knitr::include_graphics("map_township_residential_change.png")
+knitr::include_graphics("vignettes/images/map_township_residential_change.png")
 
 **Commercial and industrial properties**
 
 `r township_text("Commercial/Industrial", "commercial and industrial")`
 
-knitr::include_graphics("map_township_commercial_change.png")
+knitr::include_graphics("vignettes/images/map_township_commercial_change.png")
 
 The savings are largest where vacant land makes up a bigger share of the local tax base, and smallest in built-up areas where little vacant land exists to broaden the base.
 
