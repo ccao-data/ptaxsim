@@ -193,7 +193,7 @@ ggsave(
 
 <br>
 
-knitr::include_graphics("vignettes/images/map_vacant_parcels_polygons_tif.png")
+knitr::include_graphics("images/map_vacant_parcels_polygons_tif.png")
 
 The Northwest and Southern regions of Cook County contain the largest share of vacant land. This vacant land is largely concentrated in industrial regions along the O'Hare corridor in Elk Grove Village and in the industrial region of the South Side centered around Chicago Heights.
 
@@ -313,7 +313,7 @@ ggsave(
 
 <br>
 
-knitr::include_graphics("vignettes/images/map_vacant_share_by_municipality.png")
+knitr::include_graphics("images/map_vacant_share_by_municipality.png")
 
 # Building the counterfactual
 
@@ -676,7 +676,7 @@ ggsave(
 
 <br>
 
-knitr::include_graphics("vignettes/images/map_taxcode_rate_change.png")
+knitr::include_graphics("images/map_taxcode_rate_change.png")
 
 We can also look at which taxing agencies would see the largest change in their own tax rate.
 
@@ -799,13 +799,13 @@ township_text <- function(type, label) {
 
 `r township_text("Residential", "residential")`
 
-knitr::include_graphics("vignettes/images/map_township_residential_change.png")
+knitr::include_graphics("images/map_township_residential_change.png")
 
 **Commercial and industrial properties**
 
 `r township_text("Commercial/Industrial", "commercial and industrial")`
 
-knitr::include_graphics("vignettes/images/map_township_commercial_change.png")
+knitr::include_graphics("images/map_township_commercial_change.png")
 
 The savings are largest where vacant land makes up a bigger share of the local tax base, and smallest in built-up areas where little vacant land exists to broaden the base.
 
@@ -830,13 +830,12 @@ The analysis holds levies fixed, so it shows who pays more or less if the same d
 - **Uneven geography.** The change would fall hardest in the places with the most vacant land, which may not be the places that benefit the most from the small decreases elsewhere.
 - **Agency responses.** If taxing agencies used the larger base to raise their levies rather than lower their rates, homeowners and commercial owners would not see the decreases modeled here.
 
-<!-- TODO: Add citations from the literature review on vacant land taxes and their effects. -->
 
 ## Assumptions and limitations
 
 - **Levies are held fixed.** Agencies do not raise their levies in response to the larger base.
 - **Only vacant land assessments change.** Exemptions, other classes' assessments, TIF boundaries, and frozen EAVs are unchanged, and there are no behavioral responses such as development or sale of vacant parcels.
-- **TIF treatment.** In a TIF, new EAV only enters the tax base up to the PIN's frozen EAV. The rest goes to the TIF. <!-- TODO: note any differences from the class 212 analysis (issue 349). -->
+- **TIF treatment.** In a TIF, new EAV only enters the tax base up to the PIN's frozen EAV. The rest goes to the TIF.
 - **Class definition.** Classes 100 and 190 are treated as vacant land. Class 190 (minor improvement on vacant land) accounts for `r pct(100 * mean(vacant_bills$class == "190"), 0)` of vacant PINs and `r pct(100 * sum(vacant_bills$change[vacant_bills$class == "190"]) / vacant_added, 0)` of the added tax billed to vacant land. Rerunning the analysis with `vacant_classes <- "100"` tests the sensitivity of the results to this choice.
 - **Medians.** Municipality, township, and class figures are medians of each PIN's bill or percent change.
 
