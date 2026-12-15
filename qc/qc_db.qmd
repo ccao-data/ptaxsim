@@ -336,8 +336,11 @@ map_dfr(tables, function(t) {
 
 ## Table DDL differences
 
-If any tables have different DDL, make sure that we intended to change those
-table definitions by checking the git diff for the new release branch.
+If any tables have different [DDL
+statements](https://en.wikipedia.org/wiki/Data_definition_language) between
+the old and new versions of the database, make sure that we intended to change
+those table definitions by checking the git diff for the DDL files
+`data-raw/create_db.sql` and `data-raw/create_db_geometry.sql`.
 
 ```{r ddl_differences}
 ddl_diff <- full_join(
