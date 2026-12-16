@@ -472,6 +472,17 @@ column for the last two years and flag large changes.
 yoy_stats <- map_dfr(keep(tables, has_year), function(t) {
   ci <- col_info(t) %>% filter(name != "year")
   num_cols <- ci$name[ci$is_numeric]
+  # Defunct rows have 0 or NULL in every non-key numeric column. The Clerk
+  # keeps these around and later removes them, so we exclude them from the
+  # zero_or_null counts to avoid spurious swings
+  val_cols <- ci$name[ci$is_numeric & !ci$pk]
+  not_defunct <- if (length(val_cols) > 0) {
+    glue(
+      "NOT ({paste(glue('COALESCE({val_cols}, 0) = 0'), collapse = ' AND ')})"
+    )
+  } else {
+    "1"
+  }
   exprs <- c(
     "COUNT(*) AS n__rows",
     glue("SUM({ci$name} IS NULL) AS nulls__{ci$name}"),
@@ -479,7 +490,10 @@ yoy_stats <- map_dfr(keep(tables, has_year), function(t) {
     glue("AVG({num_cols}) AS mean__{num_cols}"),
     glue("MIN({num_cols}) AS min__{num_cols}"),
     glue("MAX({num_cols}) AS max__{num_cols}"),
-    glue("SUM({num_cols} = 0) AS zeros__{num_cols}")
+    glue(
+      "SUM(({num_cols} IS NULL OR {num_cols} = 0) AND {not_defunct}) ",
+      "AS zero_or_null__{num_cols}"
+    )
   )
   # cpi's year column is the CPI year, so its latest data is for prev_year
   cur_year <- if (t == "cpi") prev_year else new_year
@@ -497,7 +511,11 @@ yoy_stats <- map_dfr(keep(tables, has_year), function(t) {
 }) %>%
   mutate(
     abs_change = new - prev,
-    pct_change = if_else(prev == 0, NA_real_, (new - prev) / abs(prev))
+    pct_change = case_when(
+      prev == 0 & new == 0 ~ NA_real_,
+      prev == 0 ~ sign(new) * Inf,
+      TRUE ~ (new - prev) / abs(prev)
+    )
   )
 ```
 
@@ -567,20 +585,25 @@ yoy_stats %>%
   )
 ```
 
-### Zero-value counts that changed by >25% YoY
+### Empty-value counts that changed by >25% YoY
 
-Counts of values in each numeric column that are 0, filtered for only those
-columns whose counts changed by a large amount since the previous year of
-data.
+Counts of values in each numeric column that are 0 or null, since the Clerk's
+data vacillates between blanks and zeros. "Defunct" rows, where every non-key
+numeric column is 0 or null, are excluded from these counts, since the Clerk
+sometimes keeps those rows around before removing them. Filtered for only those
+counts that changed by a large amount since the previous year of data.
 
 ```{r yoy_zeros}
 yoy_stats %>%
-  filter(stat == "zeros", abs(pct_change) > 0.25 | (prev == 0 & new > 0)) %>%
+  filter(
+    stat == "zero_or_null",
+    abs(pct_change) > 0.25 | (prev == 0 & new > 0)
+  ) %>%
   select(table, column, prev, new, pct_change) %>%
   show(
     n = Inf,
     highlight = list(pct_change = \(df) rep(TRUE, nrow(df))),
-    no_rows_msg = "✅ No zero-value counts changed by >25%"
+    no_rows_msg = "✅ No empty-value counts changed by >25%"
   )
 ```
 
