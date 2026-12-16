@@ -504,13 +504,20 @@ yoy_stats <- map_dfr(keep(tables, has_year), function(t) {
 
 ### Summary stats for all numeric cols
 
-This table shows all numeric columns for the sake of completeness. Columns that
-changed by more than `r pct_change_threshold * 100`% are highlighted in red.
+This table shows all numeric columns for the sake of completeness, excluding
+the `cpi` and `eq_factor` tables because we will examine those tables in their
+entirety in [Small lookup tables](#small-lookup-tables). Columns that
+changed by more than `r pct_change_threshold * 100`% are
+<span style="background-color: #f8d7da;">highlighted in red</span>.
 
 ```{r yoy_stats_all}
 yoy_stats %>%
   filter(stat %in% c("n", "sum", "mean")) %>%
+  filter(!(table %in% c("cpi", "eq_factor"))) %>%
   select(table, column, stat, prev, new, pct_change) %>%
+  # Ensure row count (`column == "rows"`) appears first for each table. This
+  # implementation works because `FALSE` is sorted before `TRUE`
+  arrange(table, column != "rows", column, stat) %>%
   show(
     n = Inf,
     highlight = list(
