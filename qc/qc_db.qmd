@@ -52,7 +52,7 @@ the functionality we need is worth the added dependency.
 ```{=html}
 <style>
   .wide-table table { display: block; overflow-x: auto; white-space: nowrap; }
-  td:has(.highlight) { background-color: #f8d7da; }
+  .hl-red, td:has(.highlight) { background-color: #f8d7da; }
 </style>
 ```
 
@@ -69,8 +69,7 @@ We use visual aids to help prioritize problems for review:
 - ✅ **Successful checks** are prefixed with a checkmark emoji.
 - ⚠️ **Possibly-failing checks** are prefixed with a warning emoji.
 - ❌ **Definitely failing checks** are prefixed with a red X emoji.
-- **Table cells containing data problems** are
-  <span style="background-color: #f8d7da;">highlighted in red</span>.
+- **Table cells containing data problems** are [highlighted in red]{.hl-red}.
 
 ```{r libraries}
 #| cache: false
@@ -398,7 +397,7 @@ row_counts %>%
 
 ## Row counts by year (new DB)
 
-Suspicious row counts are highlighted in red.
+Suspicious row counts are [highlighted in red]{.hl-red}.
 
 ```{r row_counts_wide}
 row_counts %>%
@@ -507,8 +506,8 @@ yoy_stats <- map_dfr(keep(tables, has_year), function(t) {
 This table shows all numeric columns for the sake of completeness, excluding
 the `cpi` and `eq_factor` tables because we will examine those tables in their
 entirety in [Small lookup tables](#small-lookup-tables). Columns that
-changed by more than `r pct_change_threshold * 100`% are
-<span style="background-color: #f8d7da;">highlighted in red</span>.
+changed by more than `r pct_change_threshold * 100`% are [highlighted in
+red]{.hl-red}.
 
 ```{r yoy_stats_all}
 yoy_stats %>%
@@ -551,8 +550,8 @@ yoy_stats %>%
 
 ### Null counts that changed YoY
 
-Columns that previously had no nulls are highlighted in red, since these are
-more likely to indicate errors requiring investigation.
+Columns that previously had no nulls are [highlighted in red]{.hl-red}, since
+these are more likely to indicate errors requiring investigation.
 
 ```{r yoy_nulls}
 yoy_stats %>%
@@ -587,11 +586,10 @@ yoy_stats %>%
 
 ### Min and max values
 
-Cells are <span style="background-color: #f8d7da;">highlighted in red</span> if
-**the sign of the minimum or maximum value has changed since the prior year of
-data**. Unlike other tables, this doesn't necessarily indicate an error, since
-we expect minimums and maximums to sometimes extend beyond the bounds of prior
-years.
+Cells are [highlighted in red]{.hl-red} if **the sign of the minimum or maximum
+value has changed since the prior year of data**. Unlike other tables, this
+doesn't necessarily indicate an error, since we expect minimums and maximums to
+sometimes extend beyond the bounds of prior years.
 
 ```{r yoy_min_max}
 yoy_stats %>%
