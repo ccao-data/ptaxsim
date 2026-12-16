@@ -1301,7 +1301,8 @@ q("
 ### `tif_distribution`: Rows not in `tif`, and vice versa
 
 Current and prior year mismatches shown, but only current year mismatches are
-highlighted.
+highlighted. TIFs that are cancelled this year are not highlighted, since the
+Clerk keeps them in `tif` but omits them from `tif_distribution`.
 
 ```{r tif_distribution_vs_tif}
 q("
@@ -1312,7 +1313,12 @@ q("
     END AS issue,
     COALESCE(t.year, d.year) AS year,
     t.agency_num AS tif_agency_num,
-    d.agency_num AS dist_agency_num
+    d.agency_num AS dist_agency_num,
+    CASE
+      WHEN t.cancelled_this_year IS NULL THEN NULL
+      WHEN t.cancelled_this_year = 1 THEN 'Yes'
+      ELSE 'No'
+    END AS cancelled_this_year
   FROM main.tif t
   FULL OUTER JOIN main.tif_distribution d
     ON t.year = d.year
@@ -1322,7 +1328,12 @@ q("
 ") %>%
   arrange(desc(year)) %>%
   show(
-    highlight = list(issue = \(df) df$year == new_year & !is.na(df$issue)),
+    highlight = list(
+      issue = \(df) {
+        df$year == new_year & !is.na(df$issue) &
+          !(df$cancelled_this_year %in% "Yes")
+      }
+    ),
     no_rows_msg = "✅ All TIFs match between `tif` and `tif_distribution"
   )
 ```
@@ -1523,7 +1534,49 @@ q("
   show()
 ```
 
-### `pin_tif_distribution`: Mismatches with `tif_distribution`
+### `pin_tif_distribution`: Rows not in `tif`, and vice versa
+
+Current and prior year mismatches shown, but only current year mismatches are
+highlighted. TIFs that are cancelled this year are not highlighted, since the
+Clerk keeps them in `tif` but omits them from `pin_tif_distribution`.
+
+```{r pin_tif_distribution_vs_tif}
+q("
+  SELECT
+    CASE
+      WHEN t.agency_num IS NULL THEN 'TIF in pin distribution but not tif'
+      WHEN d.agency_num IS NULL THEN 'TIF in tif but not pin distribution'
+    END AS issue,
+    COALESCE(t.year, d.year) AS year,
+    t.agency_num AS tif_agency_num,
+    d.agency_num AS pin_dist_agency_num,
+    CASE
+      WHEN t.cancelled_this_year IS NULL THEN NULL
+      WHEN t.cancelled_this_year = 1 THEN 'Yes'
+      ELSE 'No'
+    END AS cancelled_this_year
+  FROM main.tif t
+  FULL OUTER JOIN (
+    SELECT DISTINCT year, agency_num FROM main.pin_tif_distribution
+  ) d
+    ON t.year = d.year
+    AND t.agency_num = d.agency_num
+  WHERE COALESCE(t.year, d.year) IN ({prev_year}, {new_year})
+    AND (t.agency_num IS NULL OR d.agency_num IS NULL)
+") %>%
+  arrange(desc(year)) %>%
+  show(
+    highlight = list(
+      issue = \(df) {
+        df$year == new_year & !is.na(df$issue) &
+          !(df$cancelled_this_year %in% "Yes")
+      }
+    ),
+    no_rows_msg = "✅ All TIFs match between `tif` and `pin_tif_distribution`"
+  )
+```
+
+### `pin_tif_distribution`: Mismatches with `pin`
 
 ```{r pin_tif_dist_mismatches}
 q("
@@ -1550,7 +1603,7 @@ q("
           df$pin_tax_code_num != df$pin_tif_distribution_tax_code_num
       }
     ),
-    no_rows_msg = "✅ `pin_tif_distribution` matches `tif_distribution`"
+    no_rows_msg = "✅ `pin_tif_distribution` matches `pin`"
   )
 ```
 
