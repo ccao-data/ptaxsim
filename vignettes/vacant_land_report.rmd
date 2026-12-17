@@ -53,10 +53,10 @@ ptaxsim_db_conn <- DBI::dbConnect(RSQLite::SQLite(), here("./ptaxsim.db"))
 
 ```{r, echo=FALSE}
 # This is needed to build the vignette using GitHub Actions
-ptaxsim_db_conn <- DBI::dbConnect(
-  RSQLite::SQLite(),
-  Sys.getenv("PTAXSIM_DB_PATH")
-)
+#ptaxsim_db_conn <- DBI::dbConnect(
+ # RSQLite::SQLite(),
+  #Sys.getenv("PTAXSIM_DB_PATH")
+#)
 ```
 
 Three variables control the whole analysis. Class 100 is "Vacant Land" and class 190 is "Minor Improvement on Vacant Land" ([source](https://prodassets.cookcountyassessoril.gov/s3fs-public/form_documents/Class_codes_definitions_12.16.24_0.pdf?VersionId=O6TFbl9Nop_06LDdiBKus1AXNVzeiRoa)).
@@ -144,46 +144,43 @@ tif_pin10s <- DBI::dbGetQuery(
 
 vacant_parcels <- vacant_parcels %>%
   mutate(
-    tif = ifelse(pin10 %in% tif_pin10s$pin10, "In a TIF", "Not in a TIF")
+    tif = factor(
+      ifelse(pin10 %in% tif_pin10s$pin10, "In a TIF district", "Not in a TIF"),
+      levels = c("Not in a TIF", "In a TIF district")
+    )
   )
 
-# Centroids of all parcels, used as a light grey background and in later maps
-centroids <- DBI::dbGetQuery(
-  ptaxsim_db_conn,
-  glue_sql("
-    SELECT pin10, longitude, latitude
-    FROM pin_geometry
-    WHERE year = {tax_year}
-    ",
-    .con = ptaxsim_db_conn
-  )
-) %>%
-  filter(!is.na(longitude), !is.na(latitude)) %>%
-  distinct(pin10, .keep_all = TRUE)
+# Cook County outline from Cook Central, the County GIS data portal
+bound_county <- st_read(paste0(
+  "https://opendata.arcgis.com/api/v3/datasets/",
+  "ea127f9e96b74677892722069c984198_0/downloads/",
+  "data?format=geojson&spatialRefId=4326&where=1%3D1"
+), quiet = TRUE)
 
 vacant_map <- ggplot() +
-  geom_point(
-    data = centroids,
-    aes(x = longitude, y = latitude),
-    color = "grey90",
-    size = 0.1,
-    shape = 16
-  ) +
   geom_sf(
     data = vacant_parcels,
-    aes(fill = tif, color = tif),
-    linewidth = 0.1
+    aes(fill = tif),
+    color = NA
   ) +
+  geom_sf(data = bound_county, fill = "transparent", linewidth = 0.4) +
   scale_fill_manual(
     name = "",
-    values = c("In a TIF" = "#e41a1c", "Not in a TIF" = "#377eb8"),
-    aesthetics = c("fill", "color")
+    values = c("In a TIF district" = "#E8572E", "Not in a TIF" = "#2B4494")
+  ) +
+  labs(
+    title = "Vacant land parcels in Cook County, by TIF status",
+    subtitle = paste(scales::comma(nrow(vacant_parcels)), "vacant parcels"),
+    caption = paste0(
+      "Class ", paste(vacant_classes, collapse = " and "), " parcels, ",
+      tax_year, ". Parcels drawn at true boundaries."
+    )
   ) +
   theme_void() +
   theme(legend.position = "bottom")
 
 ggsave(
-  "images/vacant_parcels_map.png",
+  "images/map_vacant_parcels_polygons_tif.png",
   vacant_map,
   width = 8, height = 9, dpi = 200, bg = "white"
 )
