@@ -96,12 +96,17 @@ We'll also want to know which municipality each PIN is in. Municipalities are ta
 munis <- DBI::dbGetQuery(
   ptaxsim_db_conn,
   glue_sql("
-    SELECT tc.tax_code_num AS tax_code, MIN(ai.agency_name) AS muni
+    SELECT tc.tax_code_num AS tax_code,
+    tc.agency_num,
+    MIN(ai.agency_name) AS muni
     FROM tax_code tc
     INNER JOIN agency_info ai
         ON tc.agency_num = ai.agency_num
     WHERE tc.year = {tax_year}
-    AND ai.minor_type = 'MUNI'
+    AND (
+        ai.minor_type = 'MUNI'
+        OR ai.agency_name = 'TOWN CICERO'
+    )
     GROUP BY tc.tax_code_num
     ",
     .con = ptaxsim_db_conn
@@ -198,7 +203,7 @@ We can also measure how much of each municipality is vacant. To do so, we retrie
 
 <details>
 
-<summary><strong>Click here</strong> to show the code for parcel area by municipality</summary>
+<summary><strong>Click here</strong> to show the code for calculating parcel area by municipality</summary>
 
 ```{r}
 parcels <- pins %>%
@@ -207,7 +212,24 @@ parcels <- pins %>%
   summarize(
     tax_code = first(tax_code),
     muni = first(muni),
+    agency_num = first(agency_num),
     is_vacant = min(is_vacant) == 1
+  )
+# Find out what share of municipality's EAV is in Cook County
+pct_cook <- DBI::dbGetQuery(
+  ptaxsim_db_conn,
+  glue_sql("
+    SELECT
+        agency_num,
+        cty_total_eav AS total_eav,
+        cty_cook_eav AS cook_eav
+    FROM agency
+    WHERE year = {tax_year}
+    ",
+    .con = ptaxsim_db_conn
+  )
+) %>%
+  mutate(pct_cook = round(cook_eav / total_eav, 2)
   )
 
 # Calculate areas for 100,000 parcels at a time, so that the shapes of all
@@ -229,12 +251,14 @@ parcel_areas <- split(
 
 vacant_share <- parcels %>%
   inner_join(parcel_areas, by = "pin10") %>%
-  group_by(muni) %>%
+  group_by(muni, agency_num) %>%
   summarize(
     parcel_sq_mi = sum(sq_mi),
     vacant_sq_mi = sum(sq_mi[is_vacant]),
     vacant_share = 100 * vacant_sq_mi / parcel_sq_mi
-  )
+  ) %>%
+    left_join(pct_cook, by = "agency_num") %>%
+    filter(pct_cook > 0.5)
 ```
 
 </details>
@@ -260,13 +284,16 @@ dt_buttons <- list(
 
 Across Cook County, vacant parcels make up about `r pct(100 * sum(vacant_share$vacant_sq_mi) / sum(vacant_share$parcel_sq_mi))` of parcel area (`r round(sum(vacant_share$vacant_sq_mi), 1)` of `r round(sum(vacant_share$parcel_sq_mi))` square miles). The table below shows the share for each municipality. Click a column header to sort.
 
+Note that the square mileage presented here represents the area of a municipality's parcels, not the area of the municipality itself. Streets, alleys and other area in the public way are not included in the municipality total parcel square mileage calculation. For example, the City of Chicago has a total area of 234 square miles, but only 227 square miles of parcels.
+
 ```{r, echo=FALSE}
 vacant_share %>%
+  filter(parcel_sq_mi > .05) %>%
   arrange(desc(vacant_share)) %>%
   transmute(
     Municipality = nice(muni),
-    `Parcel Area (Sq. Mi.)` = round(parcel_sq_mi, 2),
-    `Vacant Area (Sq. Mi.)` = round(vacant_sq_mi, 2),
+    `All Parcels Area (Sq. Mi.)` = round(parcel_sq_mi, 2),
+    `Vacant Parcels Area (Sq. Mi.)` = round(vacant_sq_mi, 2),
     `Vacant Share (%)` = round(vacant_share, 1)
   ) %>%
   DT::datatable(
@@ -283,34 +310,49 @@ vacant_share %>%
 <summary><strong>Click here</strong> to show plot code</summary>
 
 ```{r, eval=params$make_maps}
-vacant_share_map <- centroids %>%
-  inner_join(parcels, by = "pin10") %>%
-  inner_join(vacant_share, by = "muni") %>%
-  ggplot() +
-  geom_point(
-    aes(x = longitude, y = latitude, color = vacant_share),
-    size = 0.15,
-    shape = 16
-  ) +
-  scale_color_viridis_c(
-    name = "Vacant share of\nparcel area (%)",
-    direction = -1
-  ) +
-  coord_quickmap() +
-  theme_void()
+bound_munis <- st_read(paste0(
+  "https://opendata.arcgis.com/api/v3/datasets/",
+  "534226c6b1034985aca1e14a2eb234af_2/downloads/",
+  "data?format=geojson&spatialRefId=4326&where=1%3D1"
+), quiet = TRUE) %>%
+  mutate(muni = ifelse(
+    AGENCY_DESC == "CITY OF CICERO",
+    "TOWN CICERO",
+    AGENCY_DESC))
 
-ggsave(
-  "images/vacant_share_map.png",
-  vacant_share_map,
-  width = 8, height = 9, dpi = 200, bg = "white"
-)
+vs_sf <- bound_munis %>%
+  inner_join(ungroup(vacant_share), by = "muni") %>%
+  st_transform(4326)
+
+pal <- colorNumeric("viridis", domain = vs_sf$vacant_share, reverse = TRUE)
+
+leaflet(vs_sf) %>%
+  addProviderTiles(providers$CartoDB.Positron) %>%
+  addPolygons(
+    fillColor = ~pal(vacant_share),
+    fillOpacity = 0.6,
+    color = "white",
+    weight = 0.5,
+    label = ~lapply(
+      paste0(
+        "<b>", nice(muni), "</b><br>Vacant share: ",
+        round(vacant_share, 1), "%"
+      ),
+      htmltools::HTML
+    ),
+    highlightOptions = highlightOptions(weight = 2, color = "black")
+  ) %>%
+  addLegend(
+    pal = pal,
+    values = ~vacant_share,
+    title = "Vacant share of<br>parcel area (%)",
+    labFormat = labelFormat(suffix = "%")
+  )
 ```
 
 </details>
 
 <br>
-
-![](images/map_vacant_share_by_municipality.png)
 
 # Building the counterfactual
 
@@ -604,9 +646,14 @@ The percent change in a tax code's rate is also the percent change in the bill o
 ```{r, echo=FALSE}
 rates %>%
   left_join(munis, by = "tax_code") %>%
+  group_by(muni) %>%
+  summarise(
+    rate_actual = mean(rate_actual, na.rm = TRUE),
+    rate_cf = mean(rate_cf, na.rm = TRUE),
+    pct_change = mean(pct_change, na.rm = TRUE)
+  ) %>%
   arrange(pct_change) %>%
   transmute(
-    `Tax Code` = tax_code,
     Municipality = nice(replace_na(muni, "UNINCORPORATED")),
     `Actual Rate (%)` = round(100 * rate_actual, 2),
     `Counterfactual Rate (%)` = round(100 * rate_cf, 2),
@@ -626,9 +673,10 @@ rates %>%
 <summary><strong>Click here</strong> to show plot code</summary>
 
 ```{r, eval=params$make_maps}
-rate_map <- centroids %>%
-  inner_join(parcels, by = "pin10") %>%
-  inner_join(rates, by = "tax_code") %>%
+bound_tcs <- st_read("tax_code_2025.geojson", quiet = TRUE)
+
+bound_tcs %>%
+  inner_join(rates, by = c("tax_code_num" = "tax_code")) %>%
   mutate(
     change_bin = cut(
       pct_change,
@@ -646,12 +694,13 @@ rate_map <- centroids %>%
   # Draw the biggest changes last so they sit on top
   arrange(desc(pct_change)) %>%
   ggplot() +
-  geom_point(
-    aes(x = longitude, y = latitude, color = change_bin),
-    size = 0.25,
-    shape = 16
+  annotation_map_tile(type = "cartolight", zoomin = -1) +
+  geom_sf(
+    aes(fill = change_bin),
+    alpha = 0.5,
+    linewidth = 0
   ) +
-  scale_color_brewer(
+  scale_fill_brewer(
     name = "Change in\ntax rate",
     palette = "Blues",
     direction = -1,
@@ -659,7 +708,6 @@ rate_map <- centroids %>%
     na.value = "grey85",
     guide = guide_legend(override.aes = list(size = 3))
   ) +
-  coord_quickmap() +
   theme_void()
 
 ggsave(
@@ -704,107 +752,108 @@ agency_summ %>%
 
 The agencies with the largest rate decreases are `r nice(agency_summ$agency_name[1])` (`r pct(agency_summ$pct_change[1])`), `r nice(agency_summ$agency_name[2])` (`r pct(agency_summ$pct_change[2])`), and `r nice(agency_summ$agency_name[3])` (`r pct(agency_summ$pct_change[3])`). Vacant land is a large share of the tax base of these agencies.
 
-## Change in bills by township
 
-Finally, we can look at the change in dollars by township. The first two digits of a tax code identify its township.
+## Change in TIF revenue
+
 
 ```{r}
-township_summ <- bills %>%
-  filter(major_class %in% c("Residential", "Commercial/Industrial")) %>%
-  mutate(township = substr(tax_code, 1, 2)) %>%
-  group_by(major_class, township) %>%
-  summarize(median_change = median(change), .groups = "drop")
-```
-
-<details>
-
-<summary><strong>Click here</strong> to show plot code</summary>
-
-```{r, eval=params$make_maps}
-plot_township_map <- function(type) {
-  # Only plot parcels of the given type
-  type_parcels <- bills %>%
-    filter(major_class == type) %>%
-    mutate(
-      pin10 = substr(pin, 1, 10),
-      township = substr(tax_code, 1, 2)
-    ) %>%
-    distinct(pin10, .keep_all = TRUE) %>%
-    select(pin10, township) %>%
-    inner_join(centroids, by = "pin10") %>%
-    inner_join(
-      township_summ %>% filter(major_class == type),
-      by = "township"
-    )
-
-  # Place each label in the middle of its township
-  labels <- type_parcels %>%
-    group_by(township, median_change) %>%
-    summarize(
-      longitude = median(longitude),
-      latitude = median(latitude),
-      .groups = "drop"
-    )
-
-  ggplot(type_parcels, aes(x = longitude, y = latitude)) +
-    geom_point(aes(color = median_change), size = 0.15, shape = 16) +
-    geom_text(
-      data = labels,
-      aes(label = scales::dollar(median_change, accuracy = 1)),
-      size = 3,
-      fontface = "bold",
-      check_overlap = TRUE
-    ) +
-    scale_color_viridis_c(
-      name = "Median change\nin annual bill",
-      labels = scales::label_dollar()
-    ) +
-    coord_quickmap() +
-    theme_void()
-}
-
-ggsave(
-  "images/vacant_township_residential_map.png",
-  plot_township_map("Residential"),
-  width = 8, height = 9, dpi = 200, bg = "white"
-)
-ggsave(
-  "images/vacant_township_commercial_map.png",
-  plot_township_map("Commercial/Industrial"),
-  width = 8, height = 9, dpi = 200, bg = "white"
-)
-```
-
-</details>
-
-<br>
-
-```{r, echo=FALSE}
-township_text <- function(type, label) {
-  summ <- township_summ %>% filter(major_class == type)
-  small <- summ %>% slice_max(median_change, n = 1, with_ties = FALSE)
-  large <- summ %>% slice_min(median_change, n = 1, with_ties = FALSE)
-  glue(
-    "The median {label} bill would fall by between ",
-    "{usd(small$median_change)} (township {small$township}) and ",
-    "{usd(large$median_change)} (township {large$township})."
+pin_tif_dist <- DBI::dbGetQuery(
+  ptaxsim_db_conn,
+  glue_sql("
+    SELECT
+        ptd.pin,
+        ptd.agency_num,
+        ai.agency_name AS tif_name
+    FROM pin_tif_distribution ptd
+    INNER JOIN agency_info ai
+        ON ptd.agency_num = ai.agency_num
+    WHERE ptd.year = {tax_year}",
+    .con = ptaxsim_db_conn
   )
-}
+)
+ 
+tif_revenue <- bills %>%
+  inner_join(pin_tif_dist, by = "pin", relationship = "many-to-many") %>%
+  group_by(tif_name) %>%
+  summarize(
+    n_pins = n_distinct(pin),
+    tif_rev_actual = sum(bill_tif_actual, na.rm = TRUE),
+    tif_rev_cf = sum(bill_tif_cf, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    diff_abs = tif_rev_cf - tif_rev_actual,
+    diff_pct = 100 * diff_abs / tif_rev_actual
+  ) %>%
+  arrange(desc(diff_abs))
+
+tif_muni <- pin_tif_dist %>%
+  inner_join(pins %>% select(pin, muni), by = "pin") %>%
+  count(tif_name, muni, name = "n") %>%
+  group_by(tif_name) %>%
+  slice_max(n, n = 1, with_ties = FALSE) %>%
+  ungroup() %>%
+  select(tif_name, muni)
+
+tif_revenue %>%
+  left_join(tif_muni, by = "tif_name") %>%
+  arrange(desc(diff_pct)) %>%
+  transmute(
+    Municipality = nice(muni),
+    `TIF` = nice(tif_name),
+    `PINs` = n_pins,
+    `Actual TIF Revenue` = round(tif_rev_actual),
+    `Counterfactual TIF Revenue` = round(tif_rev_cf),
+    `Difference ($)` = round(diff_abs),
+    `Difference (%)` = round(diff_pct, 1)
+  ) %>%
+  DT::datatable(
+    rownames = FALSE,
+    extensions = "Buttons",
+    options = c(dt_buttons, list(order = list(list(6, "desc"))))
+  ) %>%
+  DT::formatCurrency(
+    c("Actual TIF Revenue", "Counterfactual TIF Revenue", "Difference ($)"),
+    digits = 0
+  ) %>%
+  DT::formatString("Difference (%)", suffix = "%")
 ```
 
-**Residential properties**
 
-`r township_text("Residential", "residential")`
+```{r}
+muni_tif_revenue <- tif_revenue %>%
+  left_join(tif_muni, by = "tif_name") %>%
+  group_by(muni) %>%
+  summarise(
+    n_tifs = n_distinct(tif_name),
+    tif_rev_actual = sum(tif_rev_actual, na.rm = TRUE),
+    tif_rev_cf = sum(tif_rev_cf, na.rm = TRUE),
+  ) %>%
+    mutate(
+    diff_abs = tif_rev_cf - tif_rev_actual,
+    diff_pct = 100 * diff_abs / tif_rev_actual
+  ) %>%
+  filter(tif_rev_actual > 0)
 
-![](images/map_township_residential_change.png)
-
-**Commercial and industrial properties**
-
-`r township_text("Commercial/Industrial", "commercial and industrial")`
-
-![](images/map_township_commercial_change.png)
-
-The savings are largest where vacant land makes up a bigger share of the local tax base, and smallest in built-up areas where little vacant land exists to broaden the base.
+muni_tif_revenue %>%
+transmute(
+    Municipality = nice(muni),
+    `TIFs` = n_tifs,
+    `Actual TIF Revenue` = round(tif_rev_actual),
+    `Counterfactual TIF Revenue` = round(tif_rev_cf),
+    `Difference ($)` = round(diff_abs),
+    `Difference (%)` = round(diff_pct, 1)
+  ) %>%
+  DT::datatable(
+    rownames = FALSE,
+    extensions = "Buttons"
+  ) %>%
+  DT::formatCurrency(
+    c("Actual TIF Revenue", "Counterfactual TIF Revenue", "Difference ($)"),
+    digits = 0
+  ) %>%
+  DT::formatString("Difference (%)", suffix = "%")
+```
 
 # Discussion
 
